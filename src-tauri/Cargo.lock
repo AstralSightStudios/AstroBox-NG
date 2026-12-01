@@ -7404,6 +7404,7 @@ dependencies = [
  "ib-pinyin",
  "log 0.4.33",
  "memchr",
+ "prost",
  "rand 0.9.2",
  "regex 1.12.2",
  "serde",
