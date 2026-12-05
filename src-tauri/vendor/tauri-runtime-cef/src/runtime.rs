@@ -423,6 +423,8 @@ pub(crate) struct WinitCefApp<T: UserEvent> {
     target_os = "openbsd"
   ))]
   last_focus_probe: Option<std::time::Instant>,
+  /// Set when the last window is gone while CEF has not acknowledged the close.
+  shutdown_deadline: Option<std::time::Instant>,
 }
 
 /// Stands in for the scheduling callbacks `external_message_pump` would provide.
@@ -444,6 +446,9 @@ const CEF_WORK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(
   target_os = "openbsd"
 ))]
 const FOCUS_PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// How long to wait for CEF's `OnBeforeClose` after the last window is gone.
+const CEF_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl<T: UserEvent> WinitCefApp<T> {
   fn new(
@@ -473,6 +478,7 @@ impl<T: UserEvent> WinitCefApp<T> {
         target_os = "openbsd"
       ))]
       last_focus_probe: None,
+      shutdown_deadline: None,
     }
   }
 
@@ -821,6 +827,9 @@ impl<T: UserEvent> WinitCefApp<T> {
     for child in &appwindow.children {
       self.remove_scheme_handler_entries(child);
       child.host.close_browser(1);
+      // CloseBrowser does not destroy a windowed browser's native window;
+      // OnBeforeClose needs it gone before it fires.
+      child.destroy_native();
     }
     self.exit_if_done(event_loop);
   }
@@ -870,6 +879,8 @@ impl<T: UserEvent> WinitCefApp<T> {
       for child in &appwindow.children {
         self.remove_scheme_handler_entries(child);
         child.host.close_browser(1);
+        // Same native-window teardown as close_window.
+        child.destroy_native();
       }
     }
     self.state.windows.clear();
@@ -892,6 +903,9 @@ impl<T: UserEvent> WinitCefApp<T> {
 
   fn exit_if_done(&mut self, event_loop: &dyn ActiveEventLoop) {
     if self.state.live_browsers != 0 {
+      if self.state.windows.is_empty() && self.shutdown_deadline.is_none() {
+        self.shutdown_deadline = Some(std::time::Instant::now() + CEF_CLOSE_GRACE);
+      }
       return;
     }
 
@@ -961,6 +975,18 @@ impl<T: UserEvent> ApplicationHandler for WinitCefApp<T> {
     ))]
     self.service_glib(event_loop);
     self.sync_delegated_focus();
+    if self.state.windows.is_empty()
+      && self
+        .shutdown_deadline
+        .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+      && !self.state.exiting
+    {
+      self.state.exiting = true;
+      self.run_callback(RunEvent::Exit);
+      // CEF never acknowledged the close; cef::shutdown() aborts with a live
+      // browser, and the Exit hooks have already run.
+      std::process::exit(0);
+    }
     self.run_callback(RunEvent::MainEventsCleared);
   }
 
