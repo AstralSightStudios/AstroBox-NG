@@ -6995,6 +6995,7 @@ dependencies = [
  "account",
  "anyhow",
  "base64 0.23.1",
+ "cap-std",
  "chrono",
  "corelib",
  "crossbeam-channel",
