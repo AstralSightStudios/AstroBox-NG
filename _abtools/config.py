@@ -42,10 +42,13 @@ WORKSPACE_STATIC_EXCLUDES = [
     "modules/app_esp32s3",
     "vendor/bluest-0.6.9",
     "vendor/tauri-runtime-cef",
+    "vendor/tauri-runtime-wry",
 ]
 
 # Dependency patches outside the module/plugin globs must survive dev's repair.
-WORKSPACE_STATIC_MEMBERS = ["vendor/wasmtime-internal-jit-debug-48.0.2"]
+JIT_DEBUG_PATH = "vendor/wasmtime-internal-jit-debug"
+LEGACY_JIT_DEBUG_PATH = f"{JIT_DEBUG_PATH}-48.0.2"
+WORKSPACE_STATIC_MEMBERS = [JIT_DEBUG_PATH]
 
 # [patch.crates-io] pins required by the workspace.
 PATCH_CRATES = [
@@ -55,8 +58,9 @@ PATCH_CRATES = [
     'swift-rs = { git = "https://github.com/Searchstars/swift-rs", branch = "main" }',
     'wasmtime-internal-fiber = { git = "https://github.com/Searchstars/wasmtime", branch = "astrobox-38.0.4-android-fiber-fix" }',
     # Both dev and release need the shared Windows JIT debug registry.
-    'wasmtime-internal-jit-debug = { path = "vendor/wasmtime-internal-jit-debug-48.0.2" }',
+    f'wasmtime-internal-jit-debug = {{ path = "{JIT_DEBUG_PATH}" }}',
     'tao = { git = "https://github.com/Searchstars/tao", branch = "fix/ios-scene-configuration-lifetime" }',
+    'tauri-runtime-wry = { path = "vendor/tauri-runtime-wry" }',
 ]
 
 
@@ -146,7 +150,7 @@ def _carried_over(current: str):
     members = [
         item
         for item in _workspace_array(workspace, "members")
-        if not item.startswith(("modules/", "plugins/"))
+        if not item.startswith(("modules/", "plugins/")) and item != LEGACY_JIT_DEBUG_PATH
     ]
     excludes = _workspace_array(workspace, "exclude")
     patches = {}
@@ -154,6 +158,9 @@ def _carried_over(current: str):
         line = line.strip()
         key = _PATCH_KEY_RE.match(line)
         if key:
+            # Earlier dev runs could leave the retired versioned directory in both sections.
+            if key.group(1) == "wasmtime-internal-jit-debug":
+                line = line.replace(f'"{LEGACY_JIT_DEBUG_PATH}"', f'"{JIT_DEBUG_PATH}"')
             patches[key.group(1)] = line
     return members, excludes, patches
 
