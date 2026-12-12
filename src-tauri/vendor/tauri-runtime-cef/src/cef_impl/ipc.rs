@@ -113,10 +113,14 @@ wrap_render_process_handler! {
     fn on_context_created(
       &self,
       _browser: Option<&mut Browser>,
-      _frame: Option<&mut Frame>,
+      frame: Option<&mut Frame>,
       context: Option<&mut V8Context>,
     ) {
-      install_ipc_post_message(context);
+      // Embedded pages (including sandboxed plugin UI) use a parent-owned bridge.
+      // They must not receive the raw native IPC transport.
+      if frame.is_some_and(|frame| frame.is_main() != 0) {
+        install_ipc_post_message(context);
+      }
     }
   }
 }
@@ -143,10 +147,11 @@ pub(crate) fn on_process_message_received<T: UserEvent>(
     return 1;
   };
 
+  let Some(frame) = frame.filter(|frame| frame.is_main() != 0) else {
+    return 1;
+  };
   let mut url = CefString::from(&args.string(0)).to_string();
-  if url.is_empty()
-    && let Some(frame) = frame
-  {
+  if url.is_empty() {
     url = CefString::from(&frame.url()).to_string();
   }
   let body = CefString::from(&args.string(1)).to_string();

@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.95.0"
+rust-version = "1.97.0"
 name = "wasmtime-internal-jit-debug"
-version = "48.0.2"
+version = "51.0.1"
 authors = ["The Wasmtime Project Developers"]
 build = "build.rs"
 autolib = false
@@ -45,7 +45,7 @@ name = "wasmtime_internal_jit_debug"
 path = "src/lib.rs"
 
 [dependencies.object]
-version = "0.39.0"
+version = "0.40.0"
 features = [
     "read_core",
     "elf",
@@ -54,14 +54,14 @@ optional = true
 default-features = false
 
 [dependencies.wasmtime-versioned-export-macros]
-version = "=48.0.2"
+version = "=51.0.1"
 package = "wasmtime-internal-versioned-export-macros"
 
 [build-dependencies.cc]
 version = "1.2.0"
 
 [build-dependencies.wasmtime-versioned-export-macros]
-version = "=48.0.2"
+version = "=51.0.1"
 package = "wasmtime-internal-versioned-export-macros"
 
 [target.'cfg(target_os = "windows")'.dependencies.jit_debug_v38]
