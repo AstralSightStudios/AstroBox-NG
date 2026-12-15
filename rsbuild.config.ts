@@ -58,6 +58,13 @@ html[data-startup-theme]::after {
   pointer-events: none;
   transition: opacity 350ms ease;
 }
+html[data-startup-theme="plugin-light"]:not(.startup-theme-ready),
+html[data-startup-theme="plugin-light"]::after {
+  background: #fff;
+}
+html[data-startup-theme="plugin-light"].startup-theme-ready {
+  background: var(--color-bg);
+}
 html[data-startup-theme].startup-theme-ready::after {
   opacity: 0;
 }
@@ -67,8 +74,12 @@ html[data-startup-theme].startup-theme-ready::after {
       },
       {
         tag: "script",
-        children:
-          'document.documentElement.setAttribute("data-startup-theme", "")',
+        children: `{
+          const params = new URLSearchParams(location.search);
+          const light = params.get("astrobox_window") === "plugin"
+            && params.get("plugin_api_level") === "5" && params.get("plugin_appearance") === "light";
+          document.documentElement.setAttribute("data-startup-theme", light ? "plugin-light" : "");
+        }`,
         head: true,
         append: false,
       },
