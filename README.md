@@ -89,7 +89,7 @@ Note: The additional terms are based on the Chinese version. Other languages are
 ## 快速上手
 
 ### 环境要求
-- Rust Toolchain 1.90.0+（需启用 2024 edition 与 resolver = "3"）
+- Rust Toolchain 1.97.0+（需启用 2024 edition 与 resolver = "3"）
 - Python 3
 - Node.js 与 [pnpm](https://pnpm.io/)（**强制使用 pnpm**）
 - Git（别让我发现你没装它）
