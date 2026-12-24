@@ -8,7 +8,9 @@ use futures_lite::{stream, StreamExt};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, Message};
-use objc2_core_bluetooth::{CBCentralManager, CBManager, CBManagerAuthorization, CBManagerState, CBUUID};
+use objc2_core_bluetooth::{
+    CBCentralManager, CBManager, CBManagerAuthorization, CBManagerState, CBPeripheralState, CBUUID,
+};
 use objc2_foundation::{NSArray, NSData, NSUUID};
 use tracing::{debug, error, info, warn};
 
@@ -260,6 +262,11 @@ impl AdapterImpl {
         if self.state() != CBManagerState::PoweredOn {
             return Err(ErrorKind::AdapterUnavailable.into());
         }
+        // AstroBox: CoreBluetooth does not re-emit didConnectPeripheral when this central
+        // already holds a connected handle to the peripheral.
+        if device.0.peripheral.dispatch(|peripheral| unsafe { peripheral.state() }) == CBPeripheralState::Connected {
+            return Ok(());
+        }
 
         let mut events = self.delegate.sender().new_receiver();
         debug!("Connecting to {:?}", device);
@@ -301,6 +308,19 @@ impl AdapterImpl {
     pub async fn disconnect_device(&self, device: &Device) -> Result<()> {
         if self.state() != CBManagerState::PoweredOn {
             return Err(ErrorKind::AdapterUnavailable.into());
+        }
+
+        // AstroBox: CoreBluetooth will not fire didDisconnectPeripheral for a peripheral that
+        // is already disconnected, and does not guarantee it when canceling a Connecting attempt.
+        let state = device.0.peripheral.dispatch(|peripheral| unsafe { peripheral.state() });
+        if state == CBPeripheralState::Disconnected {
+            return Ok(());
+        }
+        if state != CBPeripheralState::Connected {
+            debug!("Canceling non-connected peripheral {:?} (state={:?})", device, state);
+            self.central
+                .dispatch(|central| unsafe { central.cancelPeripheralConnection(device.0.peripheral.get()) });
+            return Ok(());
         }
 
         let mut events = self.delegate.sender().new_receiver();
