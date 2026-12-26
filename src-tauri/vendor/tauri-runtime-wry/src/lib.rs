@@ -21,6 +21,9 @@ use raw_window_handle::{DisplayHandle, HasDisplayHandle, HasWindowHandle};
 #[cfg(windows)]
 use tauri_runtime::webview::ScrollBarStyle;
 use tauri_runtime::{
+  Cookie, DeviceEventFilter, Error, EventLoopProxy, ExitRequestedEventAction, Icon,
+  ProgressBarState, ProgressBarStatus, Result, RunEvent, Runtime, RuntimeHandle, RuntimeInitArgs,
+  UserAttentionType, UserEvent, WebviewDispatch, WebviewEventId, WindowDispatch, WindowEventId,
   dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize, Position, Size},
   monitor::Monitor,
   webview::{DetachedWebview, DownloadEvent, PendingWebview, WebviewIpcHandler},
@@ -28,9 +31,6 @@ use tauri_runtime::{
     CursorIcon, DetachedWindow, DetachedWindowWebview, DragDropEvent, PendingWindow, RawWindow,
     WebviewEvent, WindowBuilder, WindowBuilderBase, WindowEvent, WindowId, WindowSizeConstraints,
   },
-  Cookie, DeviceEventFilter, Error, EventLoopProxy, ExitRequestedEventAction, Icon,
-  ProgressBarState, ProgressBarStatus, Result, RunEvent, Runtime, RuntimeHandle, RuntimeInitArgs,
-  UserAttentionType, UserEvent, WebviewDispatch, WebviewEventId, WindowDispatch, WindowEventId,
 };
 
 #[cfg(target_vendor = "apple")]
@@ -50,7 +50,10 @@ use tao::platform::unix::{WindowBuilderExtUnix, WindowExtUnix};
 #[cfg(windows)]
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 #[cfg(windows)]
-use webview2_com::{ContainsFullScreenElementChangedEventHandler, FocusChangedEventHandler};
+use webview2_com::{
+  ContainsFullScreenElementChangedEventHandler, FocusChangedEventHandler,
+  Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+};
 #[cfg(windows)]
 use windows::Win32::Foundation::HWND;
 #[cfg(target_os = "ios")]
@@ -63,11 +66,6 @@ use wry::WebViewBuilderExtWindows;
 use wry::{WebViewBuilderExtDarwin, WebViewExtDarwin};
 
 use tao::{
-  dpi::{
-    LogicalPosition as TaoLogicalPosition, LogicalSize as TaoLogicalSize,
-    PhysicalPosition as TaoPhysicalPosition, PhysicalSize as TaoPhysicalSize,
-    Position as TaoPosition, Size as TaoSize,
-  },
   event::{Event, StartCause, WindowEvent as TaoWindowEvent},
   event_loop::{
     ControlFlow, DeviceEventFilter as TaoDeviceEventFilter, EventLoop, EventLoopBuilder,
@@ -80,12 +78,12 @@ use tao::{
     UserAttentionType as TaoUserAttentionType,
   },
 };
-use tauri_utils::config::PreventOverflowConfig;
 #[cfg(target_os = "macos")]
 use tauri_utils::TitleBarStyle;
+use tauri_utils::config::PreventOverflowConfig;
 use tauri_utils::{
-  config::{Color, WindowConfig},
   Theme,
+  config::{Color, WindowConfig},
 };
 use url::Url;
 #[cfg(windows)]
@@ -104,8 +102,8 @@ pub use wry::webview_version;
 use wry::WebViewExtWindows;
 #[cfg(target_os = "android")]
 use wry::{
-  prelude::{dispatch, find_class},
   WebViewBuilderExtAndroid, WebViewExtAndroid,
+  prelude::{dispatch, find_class},
 };
 #[cfg(not(any(
   target_os = "windows",
@@ -127,19 +125,19 @@ use tauri_runtime::ActivationPolicy;
 use std::{
   cell::RefCell,
   collections::{
-    hash_map::Entry::{Occupied, Vacant},
     BTreeMap, HashMap, HashSet,
+    hash_map::Entry::{Occupied, Vacant},
   },
   fmt,
   ops::Deref,
   path::PathBuf,
   rc::Rc,
   sync::{
-    atomic::{AtomicBool, AtomicU32, Ordering},
-    mpsc::{channel, Sender},
     Arc, Mutex, Weak,
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    mpsc::{Sender, channel},
   },
-  thread::{current as current_thread, ThreadId},
+  thread::{ThreadId, current as current_thread},
 };
 
 pub type WebviewId = u32;
@@ -159,6 +157,9 @@ mod monitor;
 mod undecorated_resizing;
 mod util;
 mod webview;
+#[cfg(windows)]
+mod webview2_profile;
+mod webview_permissions;
 mod window;
 
 pub use webview::Webview;
@@ -196,7 +197,7 @@ impl WindowIdStore {
 #[macro_export]
 macro_rules! getter {
   ($self: ident, $rx: expr, $message: expr) => {{
-    $crate::send_user_message(&$self.context, $message)?;
+    $self.context.send_user_message($message)?;
     $rx
       .recv()
       .map_err(|_| $crate::Error::FailedToReceiveMessage)
@@ -208,50 +209,6 @@ macro_rules! window_getter {
     let (tx, rx) = channel();
     getter!($self, rx, Message::Window($self.window_id, $message(tx)))
   }};
-}
-
-macro_rules! event_loop_window_getter {
-  ($self: ident, $message: expr) => {{
-    let (tx, rx) = channel();
-    getter!($self, rx, Message::EventLoopWindowTarget($message(tx)))
-  }};
-}
-
-macro_rules! webview_getter {
-  ($self: ident, $message: expr) => {{
-    let (tx, rx) = channel();
-    getter!(
-      $self,
-      rx,
-      Message::Webview(
-        *$self.window_id.lock().unwrap(),
-        $self.webview_id,
-        $message(tx)
-      )
-    )
-  }};
-}
-
-pub(crate) fn send_user_message<T: UserEvent>(
-  context: &Context<T>,
-  message: Message<T>,
-) -> Result<()> {
-  if current_thread().id() == context.main_thread_id {
-    handle_user_message(
-      &context.main_thread.window_target,
-      message,
-      UserMessageContext {
-        window_id_map: context.window_id_map.clone(),
-        windows: context.main_thread.windows.clone(),
-      },
-    );
-    Ok(())
-  } else {
-    context
-      .proxy
-      .send_event(message)
-      .map_err(|_| Error::FailedToSendMessage)
-  }
 }
 
 #[derive(Clone)]
@@ -268,6 +225,9 @@ pub struct Context<T: UserEvent> {
   webview_runtime_installed: bool,
 }
 
+unsafe impl<T: UserEvent> Send for Context<T> {}
+unsafe impl<T: UserEvent> Sync for Context<T> {}
+
 impl<T: UserEvent> Context<T> {
   pub fn run_threaded<R, F>(&self, f: F) -> R
   where
@@ -278,6 +238,44 @@ impl<T: UserEvent> Context<T> {
     } else {
       None
     })
+  }
+
+  fn send_user_message(&self, message: Message<T>) -> Result<()> {
+    if current_thread().id() == self.main_thread_id {
+      // only upgrade on the main thread: a strong reference held by another thread
+      // could become the last one and drop the event loop target there
+      let event_loop = self
+        .main_thread
+        .window_target
+        .upgrade()
+        .ok_or(Error::EventLoopClosed)?;
+      handle_user_message(&event_loop, message, &self.main_thread.windows);
+      Ok(())
+    } else {
+      self
+        .proxy
+        .send_event(message)
+        .map_err(|_| Error::FailedToSendMessage)
+    }
+  }
+
+  fn run_on_main_thread_with_event_loop<F>(&self, f: F) -> Result<()>
+  where
+    F: FnOnce(&EventLoopWindowTarget<Message<T>>, &WindowsStore) + Send + 'static,
+  {
+    self.send_user_message(Message::TaskWithEventLoop(Box::new(f)))
+  }
+
+  fn run_on_main_thread_with_event_loop_blocking<R, F>(&self, f: F) -> Result<R>
+  where
+    R: Send + 'static,
+    F: FnOnce(&EventLoopWindowTarget<Message<T>>, &WindowsStore) -> R + Send + 'static,
+  {
+    let (tx, rx) = channel();
+    self.run_on_main_thread_with_event_loop(move |event_loop, window_store| {
+      let _ = tx.send(f(event_loop, window_store));
+    })?;
+    rx.recv().map_err(|_| Error::FailedToReceiveMessage)
   }
 
   fn next_window_id(&self) -> WindowId {
@@ -317,22 +315,18 @@ impl<T: UserEvent> Context<T> {
       })
       .unwrap_or((None, false));
 
-    send_user_message(
-      self,
-      Message::CreateWindow(
+    self.run_on_main_thread_with_event_loop_blocking(move |event_loop, windows| {
+      let window = create_window(
         window_id,
-        Box::new(move |event_loop| {
-          create_window(
-            window_id,
-            webview_id.unwrap_or_default(),
-            event_loop,
-            &context,
-            pending,
-            after_window_creation,
-          )
-        }),
-      ),
-    )?;
+        webview_id.unwrap_or_default(),
+        event_loop,
+        &context,
+        pending,
+        after_window_creation,
+      )?;
+      windows.0.borrow_mut().insert(window_id, window);
+      Ok::<(), Error>(())
+    })??;
 
     let dispatcher = WryWindowDispatcher {
       window_id,
@@ -375,23 +369,54 @@ impl<T: UserEvent> Context<T> {
     let window_id_wrapper = Arc::new(Mutex::new(window_id));
     let window_id_wrapper_ = window_id_wrapper.clone();
 
-    send_user_message(
-      self,
-      Message::CreateWebview(
-        window_id,
-        Box::new(move |window, options| {
-          create_webview(
-            WebviewKind::WindowChild,
-            window,
-            window_id_wrapper_,
-            webview_id,
-            &context,
-            pending,
-            options.focused_webview,
-          )
-        }),
-      ),
-    )?;
+    self.run_on_main_thread_with_event_loop_blocking(move |_, windows| {
+      let window = windows.0.borrow().get(&window_id).map(|w| {
+        (
+          w.inner.clone(),
+          CreateWebviewOptions {
+            #[cfg(windows)]
+            focused_webview: w.focused_webview.clone(),
+            #[cfg(any(
+              target_os = "linux",
+              target_os = "dragonfly",
+              target_os = "freebsd",
+              target_os = "netbsd",
+              target_os = "openbsd"
+            ))]
+            gtk_fixed: w.gtk_fixed.clone(),
+          },
+        )
+      });
+      let Some((Some(window), _options)) = window else {
+        return Err(Error::WindowNotFound);
+      };
+
+      let webview = create_webview(
+        WebviewKind::WindowChild,
+        &window,
+        window_id_wrapper_,
+        webview_id,
+        &context,
+        pending,
+        #[cfg(windows)]
+        _options.focused_webview,
+        #[cfg(any(
+          target_os = "linux",
+          target_os = "dragonfly",
+          target_os = "freebsd",
+          target_os = "netbsd",
+          target_os = "openbsd"
+        ))]
+        _options.gtk_fixed.as_ref(),
+      )?;
+
+      let mut windows = windows.0.borrow_mut();
+      let window = windows.get_mut(&window_id).ok_or(Error::WindowNotFound)?;
+      window.webviews.push(webview);
+      window.has_children.store(true, Ordering::Relaxed);
+
+      Ok(())
+    })??;
 
     let dispatcher = WryWebviewDispatcher {
       window_id: window_id_wrapper,
@@ -404,8 +429,19 @@ impl<T: UserEvent> Context<T> {
 }
 
 #[cfg(feature = "tracing")]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ActiveTraceSpanStore(Rc<RefCell<Vec<ActiveTracingSpan>>>);
+
+// Deliberately does not borrow the inner `RefCell`: formatting can happen re-entrantly
+// while the store is already borrowed (e.g. from an event loop callback),
+// which would panic with "already borrowed".
+#[cfg(feature = "tracing")]
+impl fmt::Debug for ActiveTraceSpanStore {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ActiveTraceSpanStore")
+      .finish_non_exhaustive()
+  }
+}
 
 #[cfg(feature = "tracing")]
 impl ActiveTraceSpanStore {
@@ -426,34 +462,26 @@ pub enum ActiveTracingSpan {
   },
 }
 
-#[derive(Debug)]
 pub struct WindowsStore(pub RefCell<BTreeMap<WindowId, WindowWrapper>>);
 
-// SAFETY: we ensure this type is only used on the main thread.
-#[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl Send for WindowsStore {}
-
-// SAFETY: we ensure this type is only used on the main thread.
-#[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl Sync for WindowsStore {}
+// Deliberately does not borrow the inner `RefCell`: formatting can happen re-entrantly
+// while the store is already borrowed (e.g. from an event loop callback),
+// which would panic with "already borrowed".
+impl fmt::Debug for WindowsStore {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("WindowsStore").finish_non_exhaustive()
+  }
+}
 
 #[derive(Debug, Clone)]
 pub struct DispatcherMainThreadContext<T: UserEvent> {
-  pub window_target: EventLoopWindowTarget<Message<T>>,
+  pub window_target: Weak<EventLoopWindowTarget<Message<T>>>,
   pub web_context: WebContextStore,
   // changing this to an Rc will cause frequent app crashes.
   pub windows: Arc<WindowsStore>,
   #[cfg(feature = "tracing")]
   pub active_tracing_spans: ActiveTraceSpanStore,
 }
-
-// SAFETY: we ensure this type is only used on the main thread.
-#[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl<T: UserEvent> Send for DispatcherMainThreadContext<T> {}
-
-// SAFETY: we ensure this type is only used on the main thread.
-#[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl<T: UserEvent> Sync for DispatcherMainThreadContext<T> {}
 
 impl<T: UserEvent> fmt::Debug for Context<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -502,22 +530,17 @@ impl TryFrom<Icon<'_>> for TaoIcon {
 pub struct WindowEventWrapper(pub Option<WindowEvent>);
 
 impl WindowEventWrapper {
-  fn map_from_tao(
-    event: &TaoWindowEvent<'_>,
-    #[allow(unused_variables)] window: &WindowWrapper,
-  ) -> Self {
+  fn map_from_tao(event: &TaoWindowEvent<'_>, #[cfg(windows)] window: &WindowWrapper) -> Self {
     let event = match event {
-      TaoWindowEvent::Resized(size) => WindowEvent::Resized(PhysicalSizeWrapper(*size).into()),
-      TaoWindowEvent::Moved(position) => {
-        WindowEvent::Moved(PhysicalPositionWrapper(*position).into())
-      }
+      TaoWindowEvent::Resized(size) => WindowEvent::Resized(*size),
+      TaoWindowEvent::Moved(position) => WindowEvent::Moved(*position),
       TaoWindowEvent::Destroyed => WindowEvent::Destroyed,
       TaoWindowEvent::ScaleFactorChanged {
         scale_factor,
         new_inner_size,
       } => WindowEvent::ScaleFactorChanged {
         scale_factor: *scale_factor,
-        new_inner_size: PhysicalSizeWrapper(**new_inner_size).into(),
+        new_inner_size: **new_inner_size,
       },
       TaoWindowEvent::Focused(focused) => {
         #[cfg(not(windows))]
@@ -526,35 +549,50 @@ impl WindowEventWrapper {
         // (without receiving a webview focus, such as when clicking the taskbar app icon or using Alt + Tab)
         // in this case we must send the focus change event here
         #[cfg(windows)]
-        #[allow(clippy::collapsible_match)]
         if window.has_children.load(Ordering::Relaxed) {
-          const FOCUSED_WEBVIEW_MARKER: &str = "__tauriWindow?";
-          let mut focused_webview = window.focused_webview.lock().unwrap();
-          // when we focus a webview and the window was previously focused, we get a blur event here
-          // so on blur we should only send events if the current focus is owned by the window
-          if !*focused
-            && focused_webview
-              .as_deref()
-              .is_some_and(|w| w != FOCUSED_WEBVIEW_MARKER)
-          {
+          if !*focused {
+            // Blur events are handled in the webview side (add_LostFocus)
             return Self(None);
           }
 
-          // reset focused_webview on blur, or set to a dummy value on focus
-          // (to prevent double focus event when we click a webview after focusing a window)
-          *focused_webview = if *focused {
-            Some(FOCUSED_WEBVIEW_MARKER.to_owned())
+          let mut focused_webview = window.focused_webview.lock().unwrap();
+          if let FocusState::Blured {
+            last_focused_webview_label,
+          } = &*focused_webview
+          {
+            let should_focus_webview =
+              last_focused_webview_label
+                .as_deref()
+                .and_then(|last_focused_webview_label| {
+                  window
+                    .webviews
+                    .iter()
+                    .find(|w| w.label == last_focused_webview_label)
+                });
+            *focused_webview = FocusState::WindowFocused;
+            if let Some(should_focus_webview) = should_focus_webview {
+              drop(focused_webview);
+              let _ = should_focus_webview.focus();
+            }
+            WindowEvent::Focused(true)
           } else {
-            None
-          };
-
+            // Already focused
+            return Self(None);
+          }
+        } else if window.webviews.is_empty() {
+          // Raw tao window without webviews, forward the event
           WindowEvent::Focused(*focused)
         } else {
-          // when not on multiwebview mode, we handle focus change events on the webview (add_GotFocus and add_LostFocus)
+          // when not on multiwebview mode, wry will set focus to the webview,
+          // and we will handle focus change events on the webview (add_GotFocus and add_LostFocus)
           return Self(None);
         }
       }
       TaoWindowEvent::ThemeChanged(theme) => WindowEvent::ThemeChanged(map_theme(theme)),
+      #[cfg(mobile)]
+      TaoWindowEvent::Suspended => WindowEvent::Suspended,
+      #[cfg(mobile)]
+      TaoWindowEvent::Resumed => WindowEvent::Resumed,
       _ => return Self(None),
     };
     Self(Some(event))
@@ -571,12 +609,16 @@ impl WindowEventWrapper {
             &window.webviews,
             window.has_children.load(Ordering::Relaxed),
           );
-          Self(Some(WindowEvent::Resized(PhysicalSizeWrapper(size).into())))
+          Self(Some(WindowEvent::Resized(size)))
         } else {
           Self(None)
         }
       }
-      e => Self::map_from_tao(e, window),
+      e => Self::map_from_tao(
+        e,
+        #[cfg(windows)]
+        window,
+      ),
     }
   }
 }
@@ -605,102 +647,17 @@ impl From<MonitorHandleWrapper> for Monitor {
   fn from(monitor: MonitorHandleWrapper) -> Monitor {
     Self {
       name: monitor.0.name(),
-      position: PhysicalPositionWrapper(monitor.0.position()).into(),
-      size: PhysicalSizeWrapper(monitor.0.size()).into(),
+      position: monitor.0.position(),
+      size: monitor.0.size(),
       work_area: monitor.0.work_area(),
       scale_factor: monitor.0.scale_factor(),
     }
   }
 }
 
-pub struct PhysicalPositionWrapper<T>(pub TaoPhysicalPosition<T>);
-
-impl<T> From<PhysicalPositionWrapper<T>> for PhysicalPosition<T> {
-  fn from(position: PhysicalPositionWrapper<T>) -> Self {
-    Self {
-      x: position.0.x,
-      y: position.0.y,
-    }
-  }
-}
-
-impl<T> From<PhysicalPosition<T>> for PhysicalPositionWrapper<T> {
-  fn from(position: PhysicalPosition<T>) -> Self {
-    Self(TaoPhysicalPosition {
-      x: position.x,
-      y: position.y,
-    })
-  }
-}
-
-struct LogicalPositionWrapper<T>(TaoLogicalPosition<T>);
-
-impl<T> From<LogicalPosition<T>> for LogicalPositionWrapper<T> {
-  fn from(position: LogicalPosition<T>) -> Self {
-    Self(TaoLogicalPosition {
-      x: position.x,
-      y: position.y,
-    })
-  }
-}
-
-pub struct PhysicalSizeWrapper<T>(pub TaoPhysicalSize<T>);
-
-impl<T> From<PhysicalSizeWrapper<T>> for PhysicalSize<T> {
-  fn from(size: PhysicalSizeWrapper<T>) -> Self {
-    Self {
-      width: size.0.width,
-      height: size.0.height,
-    }
-  }
-}
-
-impl<T> From<PhysicalSize<T>> for PhysicalSizeWrapper<T> {
-  fn from(size: PhysicalSize<T>) -> Self {
-    Self(TaoPhysicalSize {
-      width: size.width,
-      height: size.height,
-    })
-  }
-}
-
-struct LogicalSizeWrapper<T>(TaoLogicalSize<T>);
-
-impl<T> From<LogicalSize<T>> for LogicalSizeWrapper<T> {
-  fn from(size: LogicalSize<T>) -> Self {
-    Self(TaoLogicalSize {
-      width: size.width,
-      height: size.height,
-    })
-  }
-}
-
-pub struct SizeWrapper(pub TaoSize);
-
-impl From<Size> for SizeWrapper {
-  fn from(size: Size) -> Self {
-    match size {
-      Size::Logical(s) => Self(TaoSize::Logical(LogicalSizeWrapper::from(s).0)),
-      Size::Physical(s) => Self(TaoSize::Physical(PhysicalSizeWrapper::from(s).0)),
-    }
-  }
-}
-
-pub struct PositionWrapper(pub TaoPosition);
-
-impl From<Position> for PositionWrapper {
-  fn from(position: Position) -> Self {
-    match position {
-      Position::Logical(s) => Self(TaoPosition::Logical(LogicalPositionWrapper::from(s).0)),
-      Position::Physical(s) => Self(TaoPosition::Physical(PhysicalPositionWrapper::from(s).0)),
-    }
-  }
-}
-
-#[cfg(desktop)]
 fn find_monitor_for_position(
   monitors: impl Iterator<Item = MonitorHandle>,
-  window_position: TaoPosition,
+  window_position: Position,
 ) -> Option<MonitorHandle> {
   monitors.into_iter().find(|m| {
     let monitor_pos = m.position();
@@ -877,22 +834,6 @@ impl WindowBuilder for WindowBuilderWrapper {
       }
     }
 
-    #[cfg(any(not(target_os = "macos"), feature = "macos-private-api"))]
-    {
-      window = window.transparent(config.transparent);
-    }
-    #[cfg(all(
-      target_os = "macos",
-      not(feature = "macos-private-api"),
-      debug_assertions
-    ))]
-    if config.transparent {
-      eprintln!(
-        "The window is set to be transparent but the `macos-private-api` is not enabled.
-        This can be enabled via the `tauri.macOSPrivateApi` configuration property <https://v2.tauri.app/reference/config/#macosprivateapi>
-      ");
-    }
-
     #[cfg(any(
       target_os = "linux",
       target_os = "dragonfly",
@@ -947,10 +888,12 @@ impl WindowBuilder for WindowBuilderWrapper {
       .content_protected(config.content_protected)
       .skip_taskbar(config.skip_taskbar)
       .theme(config.theme)
+      .no_redirection_bitmap(config.no_redirection_bitmap)
       .closable(config.closable)
       .maximizable(config.maximizable)
       .minimizable(config.minimizable)
-      .shadow(config.shadow);
+      .shadow(config.shadow)
+      .transparent(config.transparent);
 
     let mut constraints = WindowSizeConstraints::default();
 
@@ -968,6 +911,11 @@ impl WindowBuilder for WindowBuilderWrapper {
     }
     if let Some(color) = config.background_color {
       window = window.background_color(color);
+    } else {
+      #[cfg(windows)]
+      if config.transparent {
+        window = window.background_color(Color::default());
+      }
     }
     window = window.inner_size_constraints(constraints);
 
@@ -986,8 +934,9 @@ impl WindowBuilder for WindowBuilderWrapper {
     if let Some(prevent_overflow) = &config.prevent_overflow {
       window = match prevent_overflow {
         PreventOverflowConfig::Enable(true) => window.prevent_overflow(),
-        PreventOverflowConfig::Margin(margin) => window
-          .prevent_overflow_with_margin(TaoPhysicalSize::new(margin.width, margin.height).into()),
+        PreventOverflowConfig::Margin(margin) => {
+          window.prevent_overflow_with_margin(PhysicalSize::new(margin.width, margin.height).into())
+        }
         _ => window,
       };
     }
@@ -1001,28 +950,26 @@ impl WindowBuilder for WindowBuilderWrapper {
   }
 
   fn position(mut self, x: f64, y: f64) -> Self {
-    self.inner = self.inner.with_position(TaoLogicalPosition::new(x, y));
+    self.inner = self.inner.with_position(LogicalPosition::new(x, y));
     self
   }
 
   fn inner_size(mut self, width: f64, height: f64) -> Self {
-    self.inner = self
-      .inner
-      .with_inner_size(TaoLogicalSize::new(width, height));
+    self.inner = self.inner.with_inner_size(LogicalSize::new(width, height));
     self
   }
 
   fn min_inner_size(mut self, min_width: f64, min_height: f64) -> Self {
     self.inner = self
       .inner
-      .with_min_inner_size(TaoLogicalSize::new(min_width, min_height));
+      .with_min_inner_size(LogicalSize::new(min_width, min_height));
     self
   }
 
   fn max_inner_size(mut self, max_width: f64, max_height: f64) -> Self {
     self.inner = self
       .inner
-      .with_max_inner_size(TaoLogicalSize::new(max_width, max_height));
+      .with_max_inner_size(LogicalSize::new(max_width, max_height));
     self
   }
 
@@ -1115,7 +1062,6 @@ impl WindowBuilder for WindowBuilderWrapper {
     self
   }
 
-  #[cfg(any(not(target_os = "macos"), feature = "macos-private-api"))]
   fn transparent(mut self, transparent: bool) -> Self {
     self.inner = self.inner.with_transparent(transparent);
     self
@@ -1185,7 +1131,7 @@ impl WindowBuilder for WindowBuilderWrapper {
     target_os = "netbsd",
     target_os = "openbsd"
   ))]
-  fn transient_for(mut self, parent: &impl gtk::glib::IsA<gtk::Window>) -> Self {
+  fn transient_for(mut self, parent: &impl gtk::prelude::IsA<gtk::Window>) -> Self {
     self.inner = self.inner.with_transient_for(parent);
     self
   }
@@ -1306,6 +1252,14 @@ impl WindowBuilder for WindowBuilderWrapper {
     self
   }
 
+  fn no_redirection_bitmap(#[allow(unused_mut)] mut self, _enable: bool) -> Self {
+    #[cfg(windows)]
+    {
+      self.inner = self.inner.with_no_redirection_bitmap(_enable);
+    }
+    self
+  }
+
   #[cfg(target_os = "android")]
   fn activity_name<S: Into<String>>(mut self, class_name: S) -> Self {
     self.inner = self.inner.with_activity_name(class_name.into());
@@ -1315,6 +1269,12 @@ impl WindowBuilder for WindowBuilderWrapper {
   #[cfg(target_os = "android")]
   fn created_by_activity_name<S: Into<String>>(mut self, class_name: S) -> Self {
     self.inner = self.inner.with_created_by_activity_name(class_name.into());
+    self
+  }
+
+  #[cfg(target_os = "android")]
+  fn activity_id(mut self, activity_id: i32) -> Self {
+    self.inner = self.inner.with_activity_id(activity_id);
     self
   }
 
@@ -1363,19 +1323,11 @@ pub struct GtkBox(pub gtk::Box);
 #[allow(clippy::non_send_fields_in_send_ty)]
 unsafe impl Send for GtkBox {}
 
+pub struct SendRawDisplayHandle(pub raw_window_handle::RawDisplayHandle);
+unsafe impl Send for SendRawDisplayHandle {}
+
 pub struct SendRawWindowHandle(pub raw_window_handle::RawWindowHandle);
 unsafe impl Send for SendRawWindowHandle {}
-
-pub enum ApplicationMessage {
-  #[cfg(target_os = "macos")]
-  Show,
-  #[cfg(target_os = "macos")]
-  Hide,
-  #[cfg(any(target_os = "macos", target_os = "ios"))]
-  FetchDataStoreIdentifiers(Box<dyn FnOnce(Vec<[u8; 16]>) + Send + 'static>),
-  #[cfg(any(target_os = "macos", target_os = "ios"))]
-  RemoveDataStore([u8; 16], Box<dyn FnOnce(Result<()>) + Send + 'static>),
-}
 
 pub enum WindowMessage {
   AddEventListener(WindowEventId, Box<dyn Fn(&WindowEvent) + Send>),
@@ -1396,10 +1348,12 @@ pub enum WindowMessage {
   IsClosable(Sender<bool>),
   IsVisible(Sender<bool>),
   Title(Sender<String>),
-  CurrentMonitor(Sender<Option<MonitorHandle>>),
-  PrimaryMonitor(Sender<Option<MonitorHandle>>),
-  MonitorFromPoint(Sender<Option<MonitorHandle>>, (f64, f64)),
-  AvailableMonitors(Sender<Vec<MonitorHandle>>),
+  // Monitors are converted on the main thread: on iOS tao's `MonitorHandle`
+  // can only be queried (and dropped) there.
+  CurrentMonitor(Sender<Option<Monitor>>),
+  PrimaryMonitor(Sender<Option<Monitor>>),
+  MonitorFromPoint(Sender<Option<Monitor>>, (f64, f64)),
+  AvailableMonitors(Sender<Vec<Monitor>>),
   #[cfg(any(
     target_os = "linux",
     target_os = "dragonfly",
@@ -1453,6 +1407,7 @@ pub enum WindowMessage {
   SetSizeConstraints(WindowSizeConstraints),
   SetPosition(Position),
   SetFullscreen(bool),
+  SetFullscreenOnMonitor(PhysicalPosition<f64>),
   #[cfg(target_os = "macos")]
   SetSimpleFullscreen(bool),
   SetFocus,
@@ -1493,91 +1448,29 @@ impl From<SynthesizedWindowEvent> for WindowEventWrapper {
   }
 }
 
-pub enum WebviewMessage {
-  AddEventListener(WebviewEventId, Box<dyn Fn(&WebviewEvent) + Send>),
-  #[cfg(not(all(feature = "tracing", not(target_os = "android"))))]
-  EvaluateScript(String),
-  #[cfg(all(feature = "tracing", not(target_os = "android")))]
-  EvaluateScript(String, Sender<()>, tracing::Span),
-  #[cfg(not(all(feature = "tracing", not(target_os = "android"))))]
-  EvaluateScriptWithCallback(String, Box<dyn Fn(String) + Send + 'static>),
-  #[cfg(all(feature = "tracing", not(target_os = "android")))]
-  EvaluateScriptWithCallback(
-    String,
-    Box<dyn Fn(String) + Send + 'static>,
-    Sender<()>,
-    tracing::Span,
-  ),
-  CookiesForUrl(Url, Sender<Result<Vec<tauri_runtime::Cookie<'static>>>>),
-  Cookies(Sender<Result<Vec<tauri_runtime::Cookie<'static>>>>),
-  SetCookie(tauri_runtime::Cookie<'static>),
-  DeleteCookie(tauri_runtime::Cookie<'static>),
-  WebviewEvent(WebviewEvent),
-  SynthesizedWindowEvent(SynthesizedWindowEvent),
-  Navigate(Url),
-  Reload,
-  Print,
-  Close,
-  Show,
-  Hide,
-  SetPosition(Position),
-  SetSize(Size),
-  SetBounds(tauri_runtime::dpi::Rect),
-  SetFocus,
-  Reparent(WindowId, Sender<Result<()>>),
-  SetAutoResize(bool),
-  SetZoom(f64),
-  SetBackgroundColor(Option<Color>),
-  ClearAllBrowsingData,
-  // Getters
-  Url(Sender<Result<String>>),
-  Bounds(Sender<Result<tauri_runtime::dpi::Rect>>),
-  Position(Sender<Result<PhysicalPosition<i32>>>),
-  Size(Sender<Result<PhysicalSize<u32>>>),
-  WithWebview(Box<dyn FnOnce(Webview) + Send>),
-  // Devtools
-  #[cfg(any(debug_assertions, feature = "devtools"))]
-  OpenDevTools,
-  #[cfg(any(debug_assertions, feature = "devtools"))]
-  CloseDevTools,
-  #[cfg(any(debug_assertions, feature = "devtools"))]
-  IsDevToolsOpen(Sender<bool>),
-}
+pub type TaskWithEventLoop<T> =
+  Box<dyn FnOnce(&EventLoopWindowTarget<Message<T>>, &WindowsStore) + Send>;
 
-pub enum EventLoopWindowTargetMessage {
-  CursorPosition(Sender<Result<PhysicalPosition<f64>>>),
-  SetTheme(Option<Theme>),
-  SetDeviceEventFilter(DeviceEventFilter),
-}
-
-pub type CreateWindowClosure<T> =
-  Box<dyn FnOnce(&EventLoopWindowTarget<Message<T>>) -> Result<WindowWrapper> + Send>;
-
-pub type CreateWebviewClosure =
-  Box<dyn FnOnce(&Window, CreateWebviewOptions) -> Result<WebviewWrapper> + Send>;
-
-pub struct CreateWebviewOptions {
-  pub focused_webview: Arc<Mutex<Option<String>>>,
+struct CreateWebviewOptions {
+  #[cfg(windows)]
+  pub focused_webview: Arc<Mutex<FocusState>>,
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+  ))]
+  pub gtk_fixed: Option<gtk::Fixed>,
 }
 
 pub enum Message<T: 'static> {
   Task(Box<dyn FnOnce() + Send>),
-  #[cfg(target_os = "macos")]
-  SetActivationPolicy(ActivationPolicy),
-  #[cfg(target_os = "macos")]
-  SetDockVisibility(bool),
+  TaskWithEventLoop(TaskWithEventLoop<T>),
   RequestExit(i32),
-  Application(ApplicationMessage),
   Window(WindowId, WindowMessage),
-  Webview(WindowId, WebviewId, WebviewMessage),
-  EventLoopWindowTarget(EventLoopWindowTargetMessage),
-  CreateWebview(WindowId, CreateWebviewClosure),
-  CreateWindow(WindowId, CreateWindowClosure<T>),
-  CreateRawWindow(
-    WindowId,
-    Box<dyn FnOnce() -> (String, TaoWindowBuilder) + Send>,
-    Sender<Result<Weak<Window>>>,
-  ),
+  WebviewEvent(WindowId, WebviewId, WebviewEvent),
+  SynthesizedWindowEvent(WindowId, SynthesizedWindowEvent),
   UserEvent(T),
 }
 
@@ -1593,368 +1486,517 @@ impl<T: UserEvent> Clone for Message<T> {
 /// The Tauri [`WebviewDispatch`] for [`Wry`].
 #[derive(Debug, Clone)]
 pub struct WryWebviewDispatcher<T: UserEvent> {
+  // This was in a [`Mutex`] because we could change it in [`Self::reparent`]
   window_id: Arc<Mutex<WindowId>>,
   webview_id: WebviewId,
   context: Context<T>,
+}
+
+impl<T: UserEvent> WryWebviewDispatcher<T> {
+  fn window_id(&self) -> WindowId {
+    *self.window_id.lock().unwrap()
+  }
+
+  fn run_on_main_thread_with_webview<F>(&self, f: F) -> Result<()>
+  where
+    F: FnOnce(&Window, WebviewWrapper, &WindowsStore, WindowId) + Send + 'static,
+  {
+    let window_id = self.window_id();
+    let webview_id = self.webview_id;
+    self
+      .context
+      .run_on_main_thread_with_event_loop(move |_, windows| {
+        let webview_handle = windows.0.borrow().get(&window_id).map(|w| {
+          (
+            w.inner.clone(),
+            w.webviews.iter().find(|w| w.id == webview_id).cloned(),
+          )
+        });
+        if let Some((Some(window), Some(webview))) = webview_handle {
+          f(&window, webview, windows, window_id);
+        }
+      })
+  }
+
+  fn run_on_main_thread_with_webview_blocking<R, F>(&self, f: F) -> Result<R>
+  where
+    R: Send + 'static,
+    F: FnOnce(&Window, WebviewWrapper, &WindowsStore, WindowId) -> R + Send + 'static,
+  {
+    let (tx, rx) = channel();
+    self.run_on_main_thread_with_webview(move |window, webview, windows, window_id| {
+      let _ = tx.send(f(window, webview, windows, window_id));
+    })?;
+    rx.recv().map_err(|_| Error::FailedToReceiveMessage)
+  }
 }
 
 impl<T: UserEvent> WebviewDispatch<T> for WryWebviewDispatcher<T> {
   type Runtime = Wry<T>;
 
   fn run_on_main_thread<F: FnOnce() + Send + 'static>(&self, f: F) -> Result<()> {
-    send_user_message(&self.context, Message::Task(Box::new(f)))
+    self.context.send_user_message(Message::Task(Box::new(f)))
   }
 
   fn on_webview_event<F: Fn(&WebviewEvent) + Send + 'static>(&self, f: F) -> WindowEventId {
     let id = self.context.next_webview_event_id();
-    let _ = self.context.proxy.send_event(Message::Webview(
-      *self.window_id.lock().unwrap(),
-      self.webview_id,
-      WebviewMessage::AddEventListener(id, Box::new(f)),
-    ));
+    let (window_id, webview_id) = (self.window_id(), self.webview_id);
+    let _ = self
+      .context
+      .proxy
+      .send_event(Message::TaskWithEventLoop(Box::new(move |_, windows| {
+        let webview = windows
+          .0
+          .borrow()
+          .get(&window_id)
+          .and_then(|w| w.webviews.iter().find(|w| w.id == webview_id).cloned());
+        let Some(webview) = webview else { return };
+        webview
+          .webview_event_listeners
+          .lock()
+          .unwrap()
+          .insert(id, Box::new(f));
+      })));
     id
   }
 
   fn with_webview<F: FnOnce(Box<dyn std::any::Any>) + Send + 'static>(&self, f: F) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::WithWebview(Box::new(move |webview| f(Box::new(webview)))),
-      ),
-    )
+    self.run_on_main_thread_with_webview(move |_window, webview, _, _| {
+      let f = |native_webview: Webview| f(Box::new(native_webview));
+      #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+      ))]
+      {
+        f(webview.webview());
+      }
+      #[cfg(target_os = "macos")]
+      {
+        use wry::WebViewExtMacOS;
+        let platform_webview = webview.webview();
+        let manager = webview.manager();
+        let ns_window = webview.ns_window();
+        f(Webview {
+          webview: Retained::as_ptr(&platform_webview).cast_mut() as *mut std::ffi::c_void,
+          manager: Retained::as_ptr(&manager).cast_mut() as *mut std::ffi::c_void,
+          ns_window: Retained::as_ptr(&ns_window).cast_mut() as *mut std::ffi::c_void,
+        });
+      }
+      #[cfg(target_os = "ios")]
+      {
+        use wry::WebViewExtIOS;
+        let platform_webview = webview.inner.webview();
+        let manager = webview.inner.manager();
+
+        f(Webview {
+          webview: Retained::as_ptr(&platform_webview).cast_mut() as *mut std::ffi::c_void,
+          manager: Retained::as_ptr(&manager).cast_mut() as *mut std::ffi::c_void,
+          view_controller: _window.ui_view_controller(),
+        });
+      }
+      #[cfg(windows)]
+      {
+        f(Webview {
+          controller: webview.controller(),
+          environment: webview.environment(),
+        });
+      }
+      #[cfg(target_os = "android")]
+      {
+        f(webview.handle())
+      }
+    })
   }
 
   #[cfg(any(debug_assertions, feature = "devtools"))]
   fn open_devtools(&self) {
-    let _ = send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::OpenDevTools,
-      ),
-    );
+    let _ = self.run_on_main_thread_with_webview(|_, webview, _, _| {
+      webview.open_devtools();
+    });
   }
 
   #[cfg(any(debug_assertions, feature = "devtools"))]
   fn close_devtools(&self) {
-    let _ = send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::CloseDevTools,
-      ),
-    );
+    let _ = self.run_on_main_thread_with_webview(|_, webview, _, _| {
+      webview.close_devtools();
+    });
   }
 
   /// Gets the devtools window's current open state.
   #[cfg(any(debug_assertions, feature = "devtools"))]
   fn is_devtools_open(&self) -> Result<bool> {
-    webview_getter!(self, WebviewMessage::IsDevToolsOpen)
+    self.run_on_main_thread_with_webview_blocking(|_, webview, _, _| webview.is_devtools_open())
   }
 
   // Getters
 
   fn url(&self) -> Result<String> {
-    webview_getter!(self, WebviewMessage::Url)?
+    self.run_on_main_thread_with_webview_blocking(|_, webview, _, _| {
+      webview
+        .url()
+        .map(|u| u.parse().expect("invalid webview URL"))
+        .map_err(|_| Error::FailedToSendMessage)
+    })?
   }
 
   fn bounds(&self) -> Result<tauri_runtime::dpi::Rect> {
-    webview_getter!(self, WebviewMessage::Bounds)?
+    self.run_on_main_thread_with_webview_blocking(|_, webview, _, _| {
+      webview
+        .bounds()
+        .map(|bounds| tauri_runtime::dpi::Rect {
+          size: bounds.size,
+          position: bounds.position,
+        })
+        .map_err(|_| Error::FailedToSendMessage)
+    })?
   }
 
   fn position(&self) -> Result<PhysicalPosition<i32>> {
-    webview_getter!(self, WebviewMessage::Position)?
+    self.run_on_main_thread_with_webview_blocking(|window, webview, _, _| {
+      webview
+        .bounds()
+        .map(|bounds| bounds.position.to_physical(window.scale_factor()))
+        .map_err(|_| Error::FailedToSendMessage)
+    })?
   }
 
   fn size(&self) -> Result<PhysicalSize<u32>> {
-    webview_getter!(self, WebviewMessage::Size)?
+    self.run_on_main_thread_with_webview_blocking(|window, webview, _, _| {
+      webview
+        .bounds()
+        .map(|bounds| bounds.size.to_physical(window.scale_factor()))
+        .map_err(|_| Error::FailedToSendMessage)
+    })?
   }
 
   // Setters
 
   fn navigate(&self, url: Url) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::Navigate(url),
-      ),
-    )
+    self.run_on_main_thread_with_webview(move |_, webview, _, _| {
+      if let Err(e) = webview.load_url(url.as_str()) {
+        log::error!("failed to navigate to url {}: {}", url, e);
+      }
+    })
   }
 
   fn reload(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::Reload,
-      ),
-    )
+    self.run_on_main_thread_with_webview(|_, webview, _, _| {
+      if let Err(e) = webview.reload() {
+        log::error!("failed to reload: {e}");
+      }
+    })
   }
 
   fn print(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::Print,
-      ),
-    )
+    self.run_on_main_thread_with_webview(|_, webview, _, _| {
+      let _ = webview.print();
+    })
   }
 
   fn close(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::Close,
-      ),
-    )
+    self.run_on_main_thread_with_webview(|_, webview, windows, window_id| {
+      if let Some(window) = windows.0.borrow_mut().get_mut(&window_id) {
+        window.webviews.retain(|w| w.id != webview.id);
+      }
+    })
   }
 
   fn set_bounds(&self, bounds: tauri_runtime::dpi::Rect) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::SetBounds(bounds),
-      ),
-    )
+    self.run_on_main_thread_with_webview(move |window, webview, _, _| {
+      let bounds: RectWrapper = bounds.into();
+      let bounds = bounds.0;
+
+      if let Some(b) = &mut *webview.bounds.lock().unwrap() {
+        let scale_factor = window.scale_factor();
+        let size = bounds.size.to_logical::<f32>(scale_factor);
+        let position = bounds.position.to_logical::<f32>(scale_factor);
+        let window_size = webview.room(window);
+        b.width_rate = size.width / window_size.width;
+        b.height_rate = size.height / window_size.height;
+        b.x_rate = position.x / window_size.width;
+        b.y_rate = position.y / window_size.height;
+      }
+
+      if let Err(e) = webview.set_bounds(bounds) {
+        log::error!("failed to set webview size: {e}");
+      }
+    })
   }
 
   fn set_size(&self, size: Size) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::SetSize(size),
-      ),
-    )
+    self.run_on_main_thread_with_webview(move |window, webview, _, _| match webview.bounds() {
+      Ok(mut bounds) => {
+        bounds.size = size;
+
+        let scale_factor = window.scale_factor();
+        let size = size.to_logical::<f32>(scale_factor);
+
+        if let Some(b) = &mut *webview.bounds.lock().unwrap() {
+          let window_size = webview.room(window);
+          b.width_rate = size.width / window_size.width;
+          b.height_rate = size.height / window_size.height;
+        }
+
+        if let Err(e) = webview.set_bounds(bounds) {
+          log::error!("failed to set webview size: {e}");
+        }
+      }
+      Err(e) => {
+        log::error!("failed to get webview bounds: {e}");
+      }
+    })
   }
 
   fn set_position(&self, position: Position) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::SetPosition(position),
-      ),
-    )
+    self.run_on_main_thread_with_webview(move |window, webview, _, _| match webview.bounds() {
+      Ok(mut bounds) => {
+        bounds.position = position;
+
+        let scale_factor = window.scale_factor();
+        let position = position.to_logical::<f32>(scale_factor);
+
+        if let Some(b) = &mut *webview.bounds.lock().unwrap() {
+          let window_size = webview.room(window);
+          b.x_rate = position.x / window_size.width;
+          b.y_rate = position.y / window_size.height;
+        }
+
+        if let Err(e) = webview.set_bounds(bounds) {
+          log::error!("failed to set webview position: {e}");
+        }
+      }
+      Err(e) => {
+        log::error!("failed to get webview bounds: {e}");
+      }
+    })
   }
 
   fn set_focus(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::SetFocus,
-      ),
-    )
+    self.run_on_main_thread_with_webview(|_, webview, _, _| {
+      if let Err(e) = webview.focus() {
+        log::error!("failed to focus webview: {e}");
+      }
+    })
   }
 
-  fn reparent(&self, window_id: WindowId) -> Result<()> {
+  #[cfg(desktop)]
+  fn reparent(&self, new_parent_window_id: WindowId) -> Result<()> {
     let mut current_window_id = self.window_id.lock().unwrap();
-    let (tx, rx) = channel();
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *current_window_id,
-        self.webview_id,
-        WebviewMessage::Reparent(window_id, tx),
-      ),
-    )?;
 
-    rx.recv().unwrap()?;
+    let window_id_before_reparent = *current_window_id;
+    let webview_id = self.webview_id;
+    self
+      .context
+      .run_on_main_thread_with_event_loop_blocking(move |_, windows| {
+        let mut windows = windows.0.borrow_mut();
+        let new_parent = windows
+          .get(&new_parent_window_id)
+          .ok_or(Error::FailedToSendMessage)?;
+        let new_parent_window = new_parent.inner.clone().ok_or(Error::FailedToSendMessage)?;
+        #[cfg(any(
+          target_os = "linux",
+          target_os = "dragonfly",
+          target_os = "freebsd",
+          target_os = "netbsd",
+          target_os = "openbsd"
+        ))]
+        let new_parent_gtk_fixed = new_parent.gtk_fixed.clone();
 
-    *current_window_id = window_id;
+        let webviews = &mut windows
+          .get_mut(&window_id_before_reparent)
+          .ok_or(Error::FailedToSendMessage)?
+          .webviews;
+        let index = webviews
+          .iter()
+          .position(|webview| webview.id == webview_id)
+          .ok_or(Error::FailedToSendMessage)?;
+        let webview = &webviews[index];
+
+        #[cfg(target_os = "macos")]
+        let reparent_result = {
+          use wry::WebViewExtMacOS;
+          webview.inner.reparent(new_parent_window.ns_window() as _)
+        };
+        #[cfg(windows)]
+        let reparent_result = { webview.inner.reparent(new_parent_window.hwnd()) };
+
+        #[cfg(any(
+          target_os = "linux",
+          target_os = "dragonfly",
+          target_os = "freebsd",
+          target_os = "netbsd",
+          target_os = "openbsd"
+        ))]
+        let reparent_result = {
+          if let Some(fixed) = &new_parent_gtk_fixed {
+            webview.inner.reparent(fixed)
+          } else if let Some(container) = new_parent_window.default_vbox() {
+            webview.inner.reparent(container)
+          } else {
+            Err(wry::Error::MessageSender)
+          }
+        };
+        reparent_result.map_err(|e| {
+          log::error!("failed to reparent webview: {e}");
+          Error::FailedToSendMessage
+        })?;
+        let webview = webviews.remove(index);
+        windows
+          .get_mut(&new_parent_window_id)
+          .unwrap()
+          .webviews
+          .push(webview);
+        Ok::<_, Error>(())
+      })??;
+
+    *current_window_id = new_parent_window_id;
+
     Ok(())
+  }
+
+  #[cfg(not(desktop))]
+  fn reparent(&self, _window_id: WindowId) -> Result<()> {
+    // Not supported
+    Err(Error::FailedToSendMessage)
   }
 
   fn cookies_for_url(&self, url: Url) -> Result<Vec<Cookie<'static>>> {
-    let (tx, rx) = channel();
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::CookiesForUrl(url, tx),
-      ),
-    )?;
-
-    rx.recv().unwrap()
+    self.run_on_main_thread_with_webview_blocking(move |_, webview, _, _| {
+      webview
+        .cookies_for_url(url.as_str())
+        .map_err(|_| Error::FailedToSendMessage)
+    })?
   }
 
   fn cookies(&self) -> Result<Vec<Cookie<'static>>> {
-    webview_getter!(self, WebviewMessage::Cookies)?
+    self.run_on_main_thread_with_webview_blocking(|_, webview, _, _| {
+      webview.cookies().map_err(|_| Error::FailedToSendMessage)
+    })?
   }
 
   fn set_cookie(&self, cookie: Cookie<'_>) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::SetCookie(cookie.into_owned()),
-      ),
-    )?;
-    Ok(())
+    let cookie = cookie.into_owned();
+    self.run_on_main_thread_with_webview(move |_, webview, _, _| {
+      if let Err(e) = webview.set_cookie(&cookie) {
+        log::error!("failed to set webview cookie: {e}");
+      }
+    })
   }
 
   fn delete_cookie(&self, cookie: Cookie<'_>) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::DeleteCookie(cookie.into_owned()),
-      ),
-    )?;
-    Ok(())
+    let cookie = cookie.into_owned();
+    self.run_on_main_thread_with_webview(move |_, webview, _, _| {
+      if let Err(e) = webview.delete_cookie(&cookie) {
+        log::error!("failed to delete webview cookie: {e}");
+      }
+    })
   }
 
   fn set_auto_resize(&self, auto_resize: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::SetAutoResize(auto_resize),
-      ),
-    )
+    self.run_on_main_thread_with_webview(move |window, webview, _, _| match webview.bounds() {
+      Ok(bounds) => {
+        let scale_factor = window.scale_factor();
+        let window_size = webview.room(window);
+        *webview.bounds.lock().unwrap() = if auto_resize {
+          let size = bounds.size.to_logical::<f32>(scale_factor);
+          let position = bounds.position.to_logical::<f32>(scale_factor);
+          Some(WebviewBounds {
+            x_rate: position.x / window_size.width,
+            y_rate: position.y / window_size.height,
+            width_rate: size.width / window_size.width,
+            height_rate: size.height / window_size.height,
+          })
+        } else {
+          None
+        };
+      }
+      Err(e) => {
+        log::error!("failed to get webview bounds: {e}");
+      }
+    })
   }
 
-  #[cfg(all(feature = "tracing", not(target_os = "android")))]
   fn eval_script<S: Into<String>>(&self, script: S) -> Result<()> {
-    // use a channel so the EvaluateScript task uses the current span as parent
-    let (tx, rx) = channel();
-    getter!(
-      self,
-      rx,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::EvaluateScript(script.into(), tx, tracing::Span::current()),
-      )
-    )
+    let script = script.into();
+    #[cfg(all(feature = "tracing", not(target_os = "android")))]
+    let span = tracing::Span::current();
+    let evaluate = move |_: &Window, webview: WebviewWrapper, _: &WindowsStore, _: WindowId| {
+      #[cfg(all(feature = "tracing", not(target_os = "android")))]
+      let _span = span.entered();
+      if let Err(e) = webview.evaluate_script(&script) {
+        log::error!("{e}");
+      }
+    };
+    #[cfg(all(feature = "tracing", not(target_os = "android")))]
+    return self.run_on_main_thread_with_webview_blocking(evaluate);
+    #[cfg(not(all(feature = "tracing", not(target_os = "android"))))]
+    self.run_on_main_thread_with_webview(evaluate)
   }
 
-  #[cfg(not(all(feature = "tracing", not(target_os = "android"))))]
-  fn eval_script<S: Into<String>>(&self, script: S) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::EvaluateScript(script.into()),
-      ),
-    )
-  }
-
-  #[cfg(all(feature = "tracing", not(target_os = "android")))]
   fn eval_script_with_callback<S: Into<String>>(
     &self,
     script: S,
     callback: impl Fn(String) + Send + 'static,
   ) -> Result<()> {
-    // use a channel so the EvaluateScript task uses the current span as parent
-    let (tx, rx) = channel();
-    getter!(
-      self,
-      rx,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::EvaluateScriptWithCallback(
-          script.into(),
-          Box::new(callback),
-          tx,
-          tracing::Span::current(),
-        ),
-      )
-    )
-  }
-
-  #[cfg(not(all(feature = "tracing", not(target_os = "android"))))]
-  fn eval_script_with_callback<S: Into<String>>(
-    &self,
-    script: S,
-    callback: impl Fn(String) + Send + 'static,
-  ) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::EvaluateScriptWithCallback(script.into(), Box::new(callback)),
-      ),
-    )
+    let script = script.into();
+    #[cfg(all(feature = "tracing", not(target_os = "android")))]
+    let span = tracing::Span::current();
+    let evaluate = move |_: &Window, webview: WebviewWrapper, _: &WindowsStore, _: WindowId| {
+      #[cfg(all(feature = "tracing", not(target_os = "android")))]
+      let _span = span.entered();
+      if let Err(e) = webview.evaluate_script_with_callback(&script, Box::new(callback)) {
+        log::error!("{e}");
+      }
+    };
+    #[cfg(all(feature = "tracing", not(target_os = "android")))]
+    return self.run_on_main_thread_with_webview_blocking(evaluate);
+    #[cfg(not(all(feature = "tracing", not(target_os = "android"))))]
+    self.run_on_main_thread_with_webview(evaluate)
   }
 
   fn set_zoom(&self, scale_factor: f64) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::SetZoom(scale_factor),
-      ),
-    )
+    self.run_on_main_thread_with_webview(move |_, webview, _, _| {
+      if let Err(e) = webview.zoom(scale_factor) {
+        log::error!("failed to set webview zoom: {e}");
+      }
+    })
   }
 
   fn clear_all_browsing_data(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::ClearAllBrowsingData,
-      ),
-    )
+    self.run_on_main_thread_with_webview(|_, webview, _, _| {
+      if let Err(e) = webview.clear_all_browsing_data() {
+        log::error!("failed to clear webview browsing data: {e}");
+      }
+    })
   }
 
   fn hide(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::Hide,
-      ),
-    )
+    self.run_on_main_thread_with_webview(|_, webview, _, _| {
+      if let Err(e) = webview.set_visible(false) {
+        log::error!("failed to change webview visibility: {e}");
+      }
+    })
   }
 
   fn show(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::Show,
-      ),
-    )
+    self.run_on_main_thread_with_webview(|_, webview, _, _| {
+      if let Err(e) = webview.set_visible(true) {
+        log::error!("failed to change webview visibility: {e}");
+      }
+    })
   }
 
   fn set_background_color(&self, color: Option<Color>) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Webview(
-        *self.window_id.lock().unwrap(),
-        self.webview_id,
-        WebviewMessage::SetBackgroundColor(color),
-      ),
-    )
+    self.run_on_main_thread_with_webview(move |_, webview, _, _| {
+      if let Err(e) =
+        webview.set_background_color(color.map(Into::into).unwrap_or((255, 255, 255, 255)))
+      {
+        log::error!("failed to set webview background color: {e}");
+      }
+    })
   }
 }
 
@@ -1965,7 +2007,7 @@ pub struct WryWindowDispatcher<T: UserEvent> {
   context: Context<T>,
 }
 
-// SAFETY: this is safe since the `Context` usage is guarded on `send_user_message`.
+// SAFETY: this is safe since the `Context` usage is guarded by `Context::send_user_message`.
 #[allow(clippy::non_send_fields_in_send_ty)]
 unsafe impl<T: UserEvent> Sync for WryWindowDispatcher<T> {}
 
@@ -1980,7 +2022,7 @@ impl<T: UserEvent> WindowDispatch<T> for WryWindowDispatcher<T> {
   type WindowBuilder = WindowBuilderWrapper;
 
   fn run_on_main_thread<F: FnOnce() + Send + 'static>(&self, f: F) -> Result<()> {
-    send_user_message(&self.context, Message::Task(Box::new(f)))
+    self.context.send_user_message(Message::Task(Box::new(f)))
   }
 
   fn on_window_event<F: Fn(&WindowEvent) + Send + 'static>(&self, f: F) -> WindowEventId {
@@ -2064,35 +2106,26 @@ impl<T: UserEvent> WindowDispatch<T> for WryWindowDispatcher<T> {
   }
 
   fn current_monitor(&self) -> Result<Option<Monitor>> {
-    Ok(window_getter!(self, WindowMessage::CurrentMonitor)?.map(|m| MonitorHandleWrapper(m).into()))
+    window_getter!(self, WindowMessage::CurrentMonitor)
   }
 
   fn primary_monitor(&self) -> Result<Option<Monitor>> {
-    Ok(window_getter!(self, WindowMessage::PrimaryMonitor)?.map(|m| MonitorHandleWrapper(m).into()))
+    window_getter!(self, WindowMessage::PrimaryMonitor)
   }
 
   fn monitor_from_point(&self, x: f64, y: f64) -> Result<Option<Monitor>> {
     let (tx, rx) = channel();
 
-    let _ = send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::MonitorFromPoint(tx, (x, y))),
-    );
+    let _ = self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::MonitorFromPoint(tx, (x, y)),
+    ));
 
-    Ok(
-      rx.recv()
-        .map_err(|_| crate::Error::FailedToReceiveMessage)?
-        .map(|m| MonitorHandleWrapper(m).into()),
-    )
+    rx.recv().map_err(|_| crate::Error::FailedToReceiveMessage)
   }
 
   fn available_monitors(&self) -> Result<Vec<Monitor>> {
-    Ok(
-      window_getter!(self, WindowMessage::AvailableMonitors)?
-        .into_iter()
-        .map(|m| MonitorHandleWrapper(m).into())
-        .collect(),
-    )
+    window_getter!(self, WindowMessage::AvailableMonitors)
   }
 
   fn theme(&self) -> Result<Theme> {
@@ -2141,35 +2174,32 @@ impl<T: UserEvent> WindowDispatch<T> for WryWindowDispatcher<T> {
     window_getter!(self, WindowMessage::SceneIdentifier)
   }
 
+  /// **SAFETY:** the lifetime is wrong here, use with caution!
+  /// `WryWindowDispatcher` does not own the window handle so the window can become stale before `WryWindowDispatcher` is dropped.
   fn window_handle(
     &self,
   ) -> std::result::Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError> {
     get_raw_window_handle(self)
-      .map_err(|_| raw_window_handle::HandleError::Unavailable)
-      .and_then(|r| r.map(|h| unsafe { raw_window_handle::WindowHandle::borrow_raw(h.0) }))
+      .map_err(|_| raw_window_handle::HandleError::Unavailable)?
+      .map(|h| unsafe { raw_window_handle::WindowHandle::borrow_raw(h.0) })
   }
 
   // Setters
 
   fn center(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::Center),
-    )
+    self
+      .context
+      .send_user_message(Message::Window(self.window_id, WindowMessage::Center))
   }
 
   fn request_user_attention(&self, request_type: Option<UserAttentionType>) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(
-        self.window_id,
-        WindowMessage::RequestUserAttention(request_type.map(Into::into)),
-      ),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::RequestUserAttention(request_type.map(Into::into)),
+    ))
   }
 
   // Creates a window by dispatching a message to the event loop.
-  // Note that this must be called from a separate thread, otherwise the channel will introduce a deadlock.
   fn create_window<F: Fn(RawWindow) + Send + 'static>(
     &mut self,
     pending: PendingWindow<T, Self::Runtime>,
@@ -2179,7 +2209,6 @@ impl<T: UserEvent> WindowDispatch<T> for WryWindowDispatcher<T> {
   }
 
   // Creates a webview by dispatching a message to the event loop.
-  // Note that this must be called from a separate thread, otherwise the channel will introduce a deadlock.
   fn create_webview(
     &mut self,
     pending: PendingWebview<T, Self::Runtime>,
@@ -2188,91 +2217,85 @@ impl<T: UserEvent> WindowDispatch<T> for WryWindowDispatcher<T> {
   }
 
   fn set_resizable(&self, resizable: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetResizable(resizable)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetResizable(resizable),
+    ))
   }
 
   fn set_enabled(&self, enabled: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetEnabled(enabled)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetEnabled(enabled),
+    ))
   }
 
   fn set_maximizable(&self, maximizable: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetMaximizable(maximizable)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetMaximizable(maximizable),
+    ))
   }
 
   fn set_minimizable(&self, minimizable: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetMinimizable(minimizable)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetMinimizable(minimizable),
+    ))
   }
 
   fn set_closable(&self, closable: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetClosable(closable)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetClosable(closable),
+    ))
   }
 
   fn set_title<S: Into<String>>(&self, title: S) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetTitle(title.into())),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetTitle(title.into()),
+    ))
   }
 
   fn maximize(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::Maximize),
-    )
+    self
+      .context
+      .send_user_message(Message::Window(self.window_id, WindowMessage::Maximize))
   }
 
   fn unmaximize(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::Unmaximize),
-    )
+    self
+      .context
+      .send_user_message(Message::Window(self.window_id, WindowMessage::Unmaximize))
   }
 
   fn minimize(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::Minimize),
-    )
+    self
+      .context
+      .send_user_message(Message::Window(self.window_id, WindowMessage::Minimize))
   }
 
   fn unminimize(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::Unminimize),
-    )
+    self
+      .context
+      .send_user_message(Message::Window(self.window_id, WindowMessage::Unminimize))
   }
 
   fn show(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::Show),
-    )
+    self
+      .context
+      .send_user_message(Message::Window(self.window_id, WindowMessage::Show))
   }
 
   fn hide(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::Hide),
-    )
+    self
+      .context
+      .send_user_message(Message::Window(self.window_id, WindowMessage::Hide))
   }
 
   fn close(&self) -> Result<()> {
-    // NOTE: close cannot use the `send_user_message` function because it accesses the event loop callback
+    // NOTE: close cannot use `Context::send_user_message` because it accesses the event loop callback
     self
       .context
       .proxy
@@ -2281,7 +2304,7 @@ impl<T: UserEvent> WindowDispatch<T> for WryWindowDispatcher<T> {
   }
 
   fn destroy(&self) -> Result<()> {
-    // NOTE: destroy cannot use the `send_user_message` function because it accesses the event loop callback
+    // NOTE: destroy cannot use `Context::send_user_message` because it accesses the event loop callback
     self
       .context
       .proxy
@@ -2290,257 +2313,235 @@ impl<T: UserEvent> WindowDispatch<T> for WryWindowDispatcher<T> {
   }
 
   fn set_decorations(&self, decorations: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetDecorations(decorations)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetDecorations(decorations),
+    ))
   }
 
   fn set_shadow(&self, enable: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetShadow(enable)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetShadow(enable),
+    ))
   }
 
   fn set_always_on_bottom(&self, always_on_bottom: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(
-        self.window_id,
-        WindowMessage::SetAlwaysOnBottom(always_on_bottom),
-      ),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetAlwaysOnBottom(always_on_bottom),
+    ))
   }
 
   fn set_always_on_top(&self, always_on_top: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetAlwaysOnTop(always_on_top)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetAlwaysOnTop(always_on_top),
+    ))
   }
 
   fn set_visible_on_all_workspaces(&self, visible_on_all_workspaces: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(
-        self.window_id,
-        WindowMessage::SetVisibleOnAllWorkspaces(visible_on_all_workspaces),
-      ),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetVisibleOnAllWorkspaces(visible_on_all_workspaces),
+    ))
   }
 
   fn set_content_protected(&self, protected: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(
-        self.window_id,
-        WindowMessage::SetContentProtected(protected),
-      ),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetContentProtected(protected),
+    ))
   }
 
   fn set_size(&self, size: Size) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetSize(size)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetSize(size),
+    ))
   }
 
   fn set_min_size(&self, size: Option<Size>) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetMinSize(size)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetMinSize(size),
+    ))
   }
 
   fn set_max_size(&self, size: Option<Size>) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetMaxSize(size)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetMaxSize(size),
+    ))
   }
 
   fn set_size_constraints(&self, constraints: WindowSizeConstraints) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(
-        self.window_id,
-        WindowMessage::SetSizeConstraints(constraints),
-      ),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetSizeConstraints(constraints),
+    ))
   }
 
   fn set_position(&self, position: Position) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetPosition(position)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetPosition(position),
+    ))
+  }
+
+  fn set_fullscreen_on_monitor(&self, position: PhysicalPosition<f64>) -> Result<()> {
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetFullscreenOnMonitor(position),
+    ))
   }
 
   fn set_fullscreen(&self, fullscreen: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetFullscreen(fullscreen)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetFullscreen(fullscreen),
+    ))
   }
 
   #[cfg(target_os = "macos")]
   fn set_simple_fullscreen(&self, enable: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetSimpleFullscreen(enable)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetSimpleFullscreen(enable),
+    ))
   }
 
   fn set_focus(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetFocus),
-    )
+    self
+      .context
+      .send_user_message(Message::Window(self.window_id, WindowMessage::SetFocus))
   }
 
   fn set_focusable(&self, focusable: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetFocusable(focusable)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetFocusable(focusable),
+    ))
   }
 
   fn set_icon(&self, icon: Icon) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(
-        self.window_id,
-        WindowMessage::SetIcon(TaoIcon::try_from(icon)?.0),
-      ),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetIcon(TaoIcon::try_from(icon)?.0),
+    ))
   }
 
   fn set_skip_taskbar(&self, skip: bool) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetSkipTaskbar(skip)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetSkipTaskbar(skip),
+    ))
   }
 
   fn set_cursor_grab(&self, grab: bool) -> crate::Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetCursorGrab(grab)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetCursorGrab(grab),
+    ))
   }
 
   fn set_cursor_visible(&self, visible: bool) -> crate::Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetCursorVisible(visible)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetCursorVisible(visible),
+    ))
   }
 
   fn set_cursor_icon(&self, icon: CursorIcon) -> crate::Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetCursorIcon(icon)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetCursorIcon(icon),
+    ))
   }
 
   fn set_cursor_position<Pos: Into<Position>>(&self, position: Pos) -> crate::Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(
-        self.window_id,
-        WindowMessage::SetCursorPosition(position.into()),
-      ),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetCursorPosition(position.into()),
+    ))
   }
 
   fn set_ignore_cursor_events(&self, ignore: bool) -> crate::Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetIgnoreCursorEvents(ignore)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetIgnoreCursorEvents(ignore),
+    ))
   }
 
   fn start_dragging(&self) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::DragWindow),
-    )
+    self
+      .context
+      .send_user_message(Message::Window(self.window_id, WindowMessage::DragWindow))
   }
 
   fn start_resize_dragging(&self, direction: tauri_runtime::ResizeDirection) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::ResizeDragWindow(direction)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::ResizeDragWindow(direction),
+    ))
   }
 
   fn set_badge_count(&self, count: Option<i64>, desktop_filename: Option<String>) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(
-        self.window_id,
-        WindowMessage::SetBadgeCount(count, desktop_filename),
-      ),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetBadgeCount(count, desktop_filename),
+    ))
   }
 
   fn set_badge_label(&self, label: Option<String>) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetBadgeLabel(label)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetBadgeLabel(label),
+    ))
   }
 
   fn set_overlay_icon(&self, icon: Option<Icon>) -> Result<()> {
     let icon: Result<Option<TaoIcon>> = icon.map_or(Ok(None), |x| Ok(Some(TaoIcon::try_from(x)?)));
 
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetOverlayIcon(icon?)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetOverlayIcon(icon?),
+    ))
   }
 
   fn set_progress_bar(&self, progress_state: ProgressBarState) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(
-        self.window_id,
-        WindowMessage::SetProgressBar(progress_state),
-      ),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetProgressBar(progress_state),
+    ))
   }
 
   fn set_title_bar_style(&self, style: tauri_utils::TitleBarStyle) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetTitleBarStyle(style)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetTitleBarStyle(style),
+    ))
   }
 
   fn set_traffic_light_position(&self, position: Position) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(
-        self.window_id,
-        WindowMessage::SetTrafficLightPosition(position),
-      ),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetTrafficLightPosition(position),
+    ))
   }
 
   fn set_theme(&self, theme: Option<Theme>) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetTheme(theme)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetTheme(theme),
+    ))
   }
 
   fn set_background_color(&self, color: Option<Color>) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Window(self.window_id, WindowMessage::SetBackgroundColor(color)),
-    )
+    self.context.send_user_message(Message::Window(
+      self.window_id,
+      WindowMessage::SetBackgroundColor(color),
+    ))
   }
 }
 
@@ -2593,6 +2594,27 @@ impl Drop for WebviewWrapper {
   }
 }
 
+#[cfg(windows)]
+#[derive(Debug)]
+pub enum FocusState {
+  WindowFocused,
+  WebviewFocused {
+    webview_label: String,
+  },
+  Blured {
+    last_focused_webview_label: Option<String>,
+  },
+}
+
+#[cfg(windows)]
+impl Default for FocusState {
+  fn default() -> Self {
+    Self::Blured {
+      last_focused_webview_label: None,
+    }
+  }
+}
+
 pub struct WindowWrapper {
   label: String,
   inner: Option<Arc<Window>>,
@@ -2601,13 +2623,19 @@ pub struct WindowWrapper {
   has_children: AtomicBool,
   webviews: Vec<WebviewWrapper>,
   window_event_listeners: WindowEventListeners,
-  #[cfg(windows)]
-  background_color: Option<tao::window::RGBA>,
+  /// Holds the webviews of the window, if every one of them is a child.
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+  ))]
+  gtk_fixed: Option<gtk::Fixed>,
   #[cfg(windows)]
   is_window_transparent: bool,
   #[cfg(windows)]
-  surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
-  focused_webview: Arc<Mutex<Option<String>>>,
+  focused_webview: Arc<Mutex<FocusState>>,
 }
 
 impl WindowWrapper {
@@ -2661,6 +2689,7 @@ pub trait Plugin<T: UserEvent> {
 /// A Tauri [`Runtime`] wrapper around wry.
 pub struct Wry<T: UserEvent> {
   context: Context<T>,
+  _window_target: Arc<EventLoopWindowTarget<Message<T>>>,
   event_loop: EventLoop<Message<T>>,
 }
 
@@ -2681,20 +2710,68 @@ pub struct WryHandle<T: UserEvent> {
   context: Context<T>,
 }
 
-// SAFETY: this is safe since the `Context` usage is guarded on `send_user_message`.
+// SAFETY: this is safe since the `Context` usage is guarded by `Context::send_user_message`.
 #[allow(clippy::non_send_fields_in_send_ty)]
 unsafe impl<T: UserEvent> Sync for WryHandle<T> {}
 
 impl<T: UserEvent> WryHandle<T> {
-  /// Creates a new tao window using a callback, and returns its window id.
+  fn run_on_main_thread_with_event_loop<F>(&self, f: F) -> Result<()>
+  where
+    F: FnOnce(&EventLoopWindowTarget<Message<T>>, &WindowsStore) + Send + 'static,
+  {
+    self.context.run_on_main_thread_with_event_loop(f)
+  }
+
+  fn run_on_main_thread_with_event_loop_blocking<R, F>(&self, f: F) -> Result<R>
+  where
+    R: Send + 'static,
+    F: FnOnce(&EventLoopWindowTarget<Message<T>>, &WindowsStore) -> R + Send + 'static,
+  {
+    self.context.run_on_main_thread_with_event_loop_blocking(f)
+  }
+
+  /// Creates a new tao window using a callback and returns a weak reference to it.
   pub fn create_tao_window<F: FnOnce() -> (String, TaoWindowBuilder) + Send + 'static>(
     &self,
     f: F,
   ) -> Result<Weak<Window>> {
-    let id = self.context.next_window_id();
-    let (tx, rx) = channel();
-    send_user_message(&self.context, Message::CreateRawWindow(id, Box::new(f), tx))?;
-    rx.recv().unwrap()
+    let window_id = self.context.next_window_id();
+    let window_id_map = self.context.window_id_map.clone();
+    self.run_on_main_thread_with_event_loop_blocking(move |event_loop, windows| {
+      let (label, builder) = f();
+
+      #[cfg(windows)]
+      let is_window_transparent = builder.window.transparent;
+
+      let window = builder.build(event_loop).map_err(|_| Error::CreateWindow)?;
+      window_id_map.insert(window.id(), window_id);
+
+      let window = Arc::new(window);
+
+      windows.0.borrow_mut().insert(
+        window_id,
+        WindowWrapper {
+          label,
+          has_children: AtomicBool::new(false),
+          inner: Some(window.clone()),
+          window_event_listeners: Default::default(),
+          webviews: Vec::new(),
+          #[cfg(any(
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+          ))]
+          gtk_fixed: None,
+          #[cfg(windows)]
+          is_window_transparent,
+          #[cfg(windows)]
+          focused_webview: Default::default(),
+        },
+      );
+      Ok(Arc::downgrade(&window))
+    })?
   }
 
   /// Gets the [`WindowId`] associated with the given [`TaoWindowId`].
@@ -2734,19 +2811,20 @@ impl<T: UserEvent> RuntimeHandle<T> for WryHandle<T> {
 
   #[cfg(target_os = "macos")]
   fn set_activation_policy(&self, activation_policy: ActivationPolicy) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::SetActivationPolicy(activation_policy),
-    )
+    self.run_on_main_thread_with_event_loop(move |event_loop, _| {
+      event_loop.set_activation_policy_at_runtime(tao_activation_policy(activation_policy));
+    })
   }
 
   #[cfg(target_os = "macos")]
   fn set_dock_visibility(&self, visible: bool) -> Result<()> {
-    send_user_message(&self.context, Message::SetDockVisibility(visible))
+    self.run_on_main_thread_with_event_loop(move |event_loop, _| {
+      event_loop.set_dock_visibility(visible);
+    })
   }
 
   fn request_exit(&self, code: i32) -> Result<()> {
-    // NOTE: request_exit cannot use the `send_user_message` function because it accesses the event loop callback
+    // NOTE: request_exit cannot use `Context::send_user_message` because it accesses the event loop callback
     self
       .context
       .proxy
@@ -2755,7 +2833,6 @@ impl<T: UserEvent> RuntimeHandle<T> for WryHandle<T> {
   }
 
   // Creates a window by dispatching a message to the event loop.
-  // Note that this must be called from a separate thread, otherwise the channel will introduce a deadlock.
   fn create_window<F: Fn(RawWindow) + Send + 'static>(
     &self,
     pending: PendingWindow<T, Self::Runtime>,
@@ -2765,7 +2842,6 @@ impl<T: UserEvent> RuntimeHandle<T> for WryHandle<T> {
   }
 
   // Creates a webview by dispatching a message to the event loop.
-  // Note that this must be called from a separate thread, otherwise the channel will introduce a deadlock.
   fn create_webview(
     &self,
     window_id: WindowId,
@@ -2775,78 +2851,95 @@ impl<T: UserEvent> RuntimeHandle<T> for WryHandle<T> {
   }
 
   fn run_on_main_thread<F: FnOnce() + Send + 'static>(&self, f: F) -> Result<()> {
-    send_user_message(&self.context, Message::Task(Box::new(f)))
+    self.context.send_user_message(Message::Task(Box::new(f)))
   }
 
+  /// **SAFETY:** the lifetime is wrong here, use with caution!
+  /// `WryHandle` does not own the event loop so the display handle can become stale before `WryHandle` is dropped.
   fn display_handle(
     &self,
   ) -> std::result::Result<DisplayHandle<'_>, raw_window_handle::HandleError> {
-    self.context.main_thread.window_target.display_handle()
+    self
+      .run_on_main_thread_with_event_loop_blocking(|event_loop, _| {
+        event_loop
+          .display_handle()
+          .map(|h| SendRawDisplayHandle(h.as_raw()))
+      })
+      .map_err(|_| raw_window_handle::HandleError::Unavailable)?
+      .map(|handle| {
+        // SAFETY: the lifetime is wrong here, but the alternatives are worse, see https://github.com/tauri-apps/tauri/pull/15411
+        unsafe { raw_window_handle::DisplayHandle::borrow_raw(handle.0) }
+      })
   }
 
-  fn primary_monitor(&self) -> Option<Monitor> {
-    self
-      .context
-      .main_thread
-      .window_target
-      .primary_monitor()
-      .map(|m| MonitorHandleWrapper(m).into())
+  fn primary_monitor(&self) -> Result<Option<Monitor>> {
+    self.run_on_main_thread_with_event_loop_blocking(|event_loop, _| {
+      event_loop
+        .primary_monitor()
+        .map(|m| MonitorHandleWrapper(m).into())
+    })
   }
 
-  fn monitor_from_point(&self, x: f64, y: f64) -> Option<Monitor> {
-    self
-      .context
-      .main_thread
-      .window_target
-      .monitor_from_point(x, y)
-      .map(|m| MonitorHandleWrapper(m).into())
+  fn monitor_from_point(&self, x: f64, y: f64) -> Result<Option<Monitor>> {
+    self.run_on_main_thread_with_event_loop_blocking(move |event_loop, _| {
+      event_loop
+        .monitor_from_point(x, y)
+        .map(|m| MonitorHandleWrapper(m).into())
+    })
   }
 
-  fn available_monitors(&self) -> Vec<Monitor> {
-    self
-      .context
-      .main_thread
-      .window_target
-      .available_monitors()
-      .map(|m| MonitorHandleWrapper(m).into())
-      .collect()
+  fn available_monitors(&self) -> Result<Vec<Monitor>> {
+    self.run_on_main_thread_with_event_loop_blocking(|event_loop, _| {
+      event_loop
+        .available_monitors()
+        .map(|m| MonitorHandleWrapper(m).into())
+        .collect()
+    })
   }
 
   fn cursor_position(&self) -> Result<PhysicalPosition<f64>> {
-    event_loop_window_getter!(self, EventLoopWindowTargetMessage::CursorPosition)?
-      .map(PhysicalPositionWrapper)
-      .map(Into::into)
-      .map_err(|_| Error::FailedToGetCursorPosition)
+    self.run_on_main_thread_with_event_loop_blocking(|event_loop, _| {
+      event_loop
+        .cursor_position()
+        .map_err(|_| Error::FailedToGetCursorPosition)
+    })?
   }
 
   fn set_theme(&self, theme: Option<Theme>) {
-    let _ = send_user_message(
-      &self.context,
-      Message::EventLoopWindowTarget(EventLoopWindowTargetMessage::SetTheme(theme)),
-    );
+    let _ = self.run_on_main_thread_with_event_loop(move |event_loop, _window_store| {
+      event_loop.set_theme(to_tao_theme(theme));
+      // On macOS tao caches each window's theme and only refreshes it from the
+      // system-wide appearance change notification, which the app-level
+      // `NSApp.setAppearance` call above never posts, so `Window::theme()`
+      // would keep reporting the previous value. tao's window-level setter
+      // does update the cache, so push the theme through it as well.
+      #[cfg(target_os = "macos")]
+      for window in _window_store.0.borrow().values() {
+        if let Some(inner) = &window.inner {
+          inner.set_theme(to_tao_theme(theme));
+        }
+      }
+    });
   }
 
   #[cfg(target_os = "macos")]
   fn show(&self) -> tauri_runtime::Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Application(ApplicationMessage::Show),
-    )
+    self.run_on_main_thread_with_event_loop(|event_loop, _| {
+      event_loop.show_application();
+    })
   }
 
   #[cfg(target_os = "macos")]
   fn hide(&self) -> tauri_runtime::Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Application(ApplicationMessage::Hide),
-    )
+    self.run_on_main_thread_with_event_loop(|event_loop, _| {
+      event_loop.hide_application();
+    })
   }
 
   fn set_device_event_filter(&self, filter: DeviceEventFilter) {
-    let _ = send_user_message(
-      &self.context,
-      Message::EventLoopWindowTarget(EventLoopWindowTargetMessage::SetDeviceEventFilter(filter)),
-    );
+    let _ = self.run_on_main_thread_with_event_loop(move |event_loop, _| {
+      event_loop.set_device_event_filter(DeviceEventFilterWrapper::from(filter).0);
+    });
   }
 
   #[cfg(target_os = "android")]
@@ -2862,7 +2955,9 @@ impl<T: UserEvent> RuntimeHandle<T> for WryHandle<T> {
   #[cfg(target_os = "android")]
   fn run_on_android_context<F>(&self, f: F)
   where
-    F: FnOnce(&mut jni::JNIEnv, &jni::objects::JObject, &jni::objects::JObject) + Send + 'static,
+    F: FnOnce(&mut jni::JNIEnv<'_>, &jni::objects::JObject<'_>, &jni::objects::JObject<'_>)
+      + Send
+      + 'static,
   {
     dispatch(f)
   }
@@ -2872,10 +2967,13 @@ impl<T: UserEvent> RuntimeHandle<T> for WryHandle<T> {
     &self,
     cb: F,
   ) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Application(ApplicationMessage::FetchDataStoreIdentifiers(Box::new(cb))),
-    )
+    self.run_on_main_thread(move || {
+      if let Err(e) = WebView::fetch_data_store_identifiers(cb) {
+        // this shouldn't ever happen because we're running on the main thread
+        // but let's be safe and warn here
+        log::error!("failed to fetch data store identifiers: {e}");
+      }
+    })
   }
 
   #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -2884,10 +2982,54 @@ impl<T: UserEvent> RuntimeHandle<T> for WryHandle<T> {
     uuid: [u8; 16],
     cb: F,
   ) -> Result<()> {
-    send_user_message(
-      &self.context,
-      Message::Application(ApplicationMessage::RemoveDataStore(uuid, Box::new(cb))),
-    )
+    self.run_on_main_thread(move || {
+      WebView::remove_data_store(&uuid, move |res| {
+        cb(res.map_err(|_| Error::FailedToRemoveDataStore))
+      });
+    })
+  }
+
+  #[cfg(any(target_os = "macos", target_os = "ios"))]
+  fn fetch_profile_identifiers<F: FnOnce(Vec<[u8; 16]>) + Send + 'static>(
+    &self,
+    _data_directories: Vec<PathBuf>,
+    cb: F,
+  ) -> Result<()> {
+    self.fetch_data_store_identifiers(cb)
+  }
+
+  #[cfg(windows)]
+  fn fetch_profile_identifiers<F: FnOnce(Vec<[u8; 16]>) + Send + 'static>(
+    &self,
+    data_directories: Vec<PathBuf>,
+    cb: F,
+  ) -> Result<()> {
+    cb(webview2_profile::fetch_profile_identifiers(
+      &data_directories,
+    ));
+    Ok(())
+  }
+
+  #[cfg(any(target_os = "macos", target_os = "ios"))]
+  fn remove_profile<F: FnOnce(Result<()>) + Send + 'static>(
+    &self,
+    _data_directories: Vec<PathBuf>,
+    profile_identifier: [u8; 16],
+    cb: F,
+  ) -> Result<()> {
+    self.remove_data_store(profile_identifier, cb)
+  }
+
+  #[cfg(windows)]
+  fn remove_profile<F: FnOnce(Result<()>) + Send + 'static>(
+    &self,
+    data_directories: Vec<PathBuf>,
+    profile_identifier: [u8; 16],
+    cb: F,
+  ) -> Result<()> {
+    self.run_on_main_thread_with_event_loop(move |_, windows| {
+      webview2_profile::remove_profile(windows, data_directories, profile_identifier, Box::new(cb));
+    })
   }
 }
 
@@ -2920,15 +3062,18 @@ impl<T: UserEvent> Wry<T> {
     let main_thread_id = current_thread().id();
     let web_context = WebContextStore::default();
 
+    #[allow(clippy::arc_with_non_send_sync)]
     let windows = Arc::new(WindowsStore(RefCell::new(BTreeMap::default())));
     let window_id_map = WindowIdStore::default();
+
+    let window_target = Arc::new(event_loop.deref().clone());
 
     let context = Context {
       window_id_map,
       main_thread_id,
       proxy: event_loop.create_proxy(),
       main_thread: DispatcherMainThreadContext {
-        window_target: event_loop.deref().clone(),
+        window_target: Arc::downgrade(&window_target),
         web_context,
         windows,
         #[cfg(feature = "tracing")]
@@ -2944,6 +3089,7 @@ impl<T: UserEvent> Wry<T> {
 
     Ok(Self {
       context,
+      _window_target: window_target,
       event_loop,
     })
   }
@@ -3059,78 +3205,26 @@ impl<T: UserEvent> Runtime<T> for Wry<T> {
     window_id: WindowId,
     pending: PendingWebview<T, Self>,
   ) -> Result<DetachedWebview<T, Self>> {
-    let label = pending.label.clone();
-
-    let window = self
-      .context
-      .main_thread
-      .windows
-      .0
-      .borrow()
-      .get(&window_id)
-      .map(|w| (w.inner.clone(), w.focused_webview.clone()));
-    if let Some((Some(window), focused_webview)) = window {
-      let window_id_wrapper = Arc::new(Mutex::new(window_id));
-
-      let webview_id = self.context.next_webview_id();
-
-      let webview = create_webview(
-        WebviewKind::WindowChild,
-        &window,
-        window_id_wrapper.clone(),
-        webview_id,
-        &self.context,
-        pending,
-        focused_webview,
-      )?;
-
-      if let Some(w) = self
-        .context
-        .main_thread
-        .windows
-        .0
-        .borrow_mut()
-        .get_mut(&window_id)
-      {
-        w.webviews.push(webview);
-        w.has_children.store(true, Ordering::Relaxed);
-      }
-
-      let dispatcher = WryWebviewDispatcher {
-        window_id: window_id_wrapper,
-        webview_id,
-        context: self.context.clone(),
-      };
-
-      Ok(DetachedWebview { label, dispatcher })
-    } else {
-      Err(Error::WindowNotFound)
-    }
+    self.context.create_webview(window_id, pending)
   }
 
   fn primary_monitor(&self) -> Option<Monitor> {
     self
-      .context
-      .main_thread
-      .window_target
+      .event_loop
       .primary_monitor()
       .map(|m| MonitorHandleWrapper(m).into())
   }
 
   fn monitor_from_point(&self, x: f64, y: f64) -> Option<Monitor> {
     self
-      .context
-      .main_thread
-      .window_target
+      .event_loop
       .monitor_from_point(x, y)
       .map(|m| MonitorHandleWrapper(m).into())
   }
 
   fn available_monitors(&self) -> Vec<Monitor> {
     self
-      .context
-      .main_thread
-      .window_target
+      .event_loop
       .available_monitors()
       .map(|m| MonitorHandleWrapper(m).into())
       .collect()
@@ -3138,12 +3232,8 @@ impl<T: UserEvent> Runtime<T> for Wry<T> {
 
   fn cursor_position(&self) -> Result<PhysicalPosition<f64>> {
     self
-      .context
-      .main_thread
-      .window_target
+      .event_loop
       .cursor_position()
-      .map(PhysicalPositionWrapper)
-      .map(Into::into)
       .map_err(|_| Error::FailedToGetCursorPosition)
   }
 
@@ -3156,6 +3246,11 @@ impl<T: UserEvent> Runtime<T> for Wry<T> {
     self
       .event_loop
       .set_activation_policy(tao_activation_policy(activation_policy));
+  }
+
+  #[cfg(target_os = "macos")]
+  fn set_activate_ignoring_other_apps(&mut self, ignore: bool) {
+    self.event_loop.set_activate_ignoring_other_apps(ignore);
   }
 
   #[cfg(target_os = "macos")]
@@ -3182,13 +3277,13 @@ impl<T: UserEvent> Runtime<T> for Wry<T> {
   #[cfg(desktop)]
   fn run_iteration<F: FnMut(RunEvent<T>) + 'static>(&mut self, mut callback: F) {
     use tao::platform::run_return::EventLoopExtRunReturn;
-    let windows = self.context.main_thread.windows.clone();
-    let window_id_map = self.context.window_id_map.clone();
+    let windows = &self.context.main_thread.windows;
+    let window_id_map = &self.context.window_id_map;
     let web_context = &self.context.main_thread.web_context;
-    let plugins = self.context.plugins.clone();
+    let plugins = &self.context.plugins;
 
     #[cfg(feature = "tracing")]
-    let active_tracing_spans = self.context.main_thread.active_tracing_spans.clone();
+    let active_tracing_spans = &self.context.main_thread.active_tracing_spans;
 
     let proxy = self.event_loop.create_proxy();
 
@@ -3208,10 +3303,10 @@ impl<T: UserEvent> Runtime<T> for Wry<T> {
             control_flow,
             EventLoopIterationContext {
               callback: &mut callback,
-              window_id_map: window_id_map.clone(),
-              windows: windows.clone(),
+              window_id_map,
+              windows,
               #[cfg(feature = "tracing")]
-              active_tracing_spans: active_tracing_spans.clone(),
+              active_tracing_spans,
             },
             web_context,
           );
@@ -3226,18 +3321,17 @@ impl<T: UserEvent> Runtime<T> for Wry<T> {
           control_flow,
           EventLoopIterationContext {
             callback: &mut callback,
-            windows: windows.clone(),
-            window_id_map: window_id_map.clone(),
+            windows,
+            window_id_map,
             #[cfg(feature = "tracing")]
-            active_tracing_spans: active_tracing_spans.clone(),
+            active_tracing_spans,
           },
         );
       });
   }
 
   fn run<F: FnMut(RunEvent<T>) + 'static>(self, callback: F) {
-    let event_handler = make_event_handler(&self, callback);
-
+    let event_handler = make_event_handler(self.context, callback);
     self.event_loop.run(event_handler)
   }
 
@@ -3245,8 +3339,7 @@ impl<T: UserEvent> Runtime<T> for Wry<T> {
   fn run_return<F: FnMut(RunEvent<T>) + 'static>(mut self, callback: F) -> i32 {
     use tao::platform::run_return::EventLoopExtRunReturn;
 
-    let event_handler = make_event_handler(&self, callback);
-
+    let event_handler = make_event_handler(self.context, callback);
     self.event_loop.run_return(event_handler)
   }
 
@@ -3257,22 +3350,18 @@ impl<T: UserEvent> Runtime<T> for Wry<T> {
   }
 }
 
-fn make_event_handler<T, F>(
-  runtime: &Wry<T>,
+fn make_event_handler<T: UserEvent, F: FnMut(RunEvent<T>) + 'static>(
+  context: Context<T>,
   mut callback: F,
-) -> impl FnMut(Event<'_, Message<T>>, &EventLoopWindowTarget<Message<T>>, &mut ControlFlow)
-where
-  T: UserEvent,
-  F: FnMut(RunEvent<T>) + 'static,
-{
-  let windows = runtime.context.main_thread.windows.clone();
-  let window_id_map = runtime.context.window_id_map.clone();
-  let web_context = runtime.context.main_thread.web_context.clone();
-  let plugins = runtime.context.plugins.clone();
+) -> impl FnMut(Event<'_, Message<T>>, &EventLoopWindowTarget<Message<T>>, &mut ControlFlow) {
+  let windows = context.main_thread.windows;
+  let window_id_map = context.window_id_map;
+  let web_context = context.main_thread.web_context;
+  let plugins = context.plugins;
 
   #[cfg(feature = "tracing")]
-  let active_tracing_spans = runtime.context.main_thread.active_tracing_spans.clone();
-  let proxy = runtime.event_loop.create_proxy();
+  let active_tracing_spans = context.main_thread.active_tracing_spans;
+  let proxy = context.proxy;
 
   move |event, event_loop, control_flow| {
     for p in plugins.lock().unwrap().iter_mut() {
@@ -3283,10 +3372,10 @@ where
         control_flow,
         EventLoopIterationContext {
           callback: &mut callback,
-          window_id_map: window_id_map.clone(),
-          windows: windows.clone(),
+          window_id_map: &window_id_map,
+          windows: &windows,
           #[cfg(feature = "tracing")]
-          active_tracing_spans: active_tracing_spans.clone(),
+          active_tracing_spans: &active_tracing_spans,
         },
         &web_context,
       );
@@ -3300,10 +3389,10 @@ where
       control_flow,
       EventLoopIterationContext {
         callback: &mut callback,
-        window_id_map: window_id_map.clone(),
-        windows: windows.clone(),
+        window_id_map: &window_id_map,
+        windows: &windows,
         #[cfg(feature = "tracing")]
-        active_tracing_spans: active_tracing_spans.clone(),
+        active_tracing_spans: &active_tracing_spans,
       },
     );
   }
@@ -3311,116 +3400,154 @@ where
 
 pub struct EventLoopIterationContext<'a, T: UserEvent> {
   pub callback: &'a mut (dyn FnMut(RunEvent<T>) + 'static),
-  pub window_id_map: WindowIdStore,
-  pub windows: Arc<WindowsStore>,
+  pub window_id_map: &'a WindowIdStore,
+  pub windows: &'a WindowsStore,
   #[cfg(feature = "tracing")]
-  pub active_tracing_spans: ActiveTraceSpanStore,
-}
-
-struct UserMessageContext {
-  windows: Arc<WindowsStore>,
-  window_id_map: WindowIdStore,
+  pub active_tracing_spans: &'a ActiveTraceSpanStore,
 }
 
 fn handle_user_message<T: UserEvent>(
   event_loop: &EventLoopWindowTarget<Message<T>>,
   message: Message<T>,
-  context: UserMessageContext,
+  windows: &WindowsStore,
 ) {
-  let UserMessageContext {
-    window_id_map,
-    windows,
-  } = context;
   match message {
     Message::Task(task) => task(),
-    #[cfg(target_os = "macos")]
-    Message::SetActivationPolicy(activation_policy) => {
-      event_loop.set_activation_policy_at_runtime(tao_activation_policy(activation_policy))
-    }
-    #[cfg(target_os = "macos")]
-    Message::SetDockVisibility(visible) => event_loop.set_dock_visibility(visible),
+    Message::TaskWithEventLoop(task) => task(event_loop, windows),
     Message::RequestExit(_code) => panic!("cannot handle RequestExit on the main thread"),
-    Message::Application(application_message) => match application_message {
-      #[cfg(target_os = "macos")]
-      ApplicationMessage::Show => {
-        event_loop.show_application();
-      }
-      #[cfg(target_os = "macos")]
-      ApplicationMessage::Hide => {
-        event_loop.hide_application();
-      }
-      #[cfg(any(target_os = "macos", target_os = "ios"))]
-      ApplicationMessage::FetchDataStoreIdentifiers(cb) => {
-        if let Err(e) = WebView::fetch_data_store_identifiers(cb) {
-          // this shouldn't ever happen because we're running on the main thread
-          // but let's be safe and warn here
-          log::error!("failed to fetch data store identifiers: {e}");
-        }
-      }
-      #[cfg(any(target_os = "macos", target_os = "ios"))]
-      ApplicationMessage::RemoveDataStore(uuid, cb) => {
-        WebView::remove_data_store(&uuid, move |res| {
-          cb(res.map_err(|_| Error::FailedToRemoveDataStore))
-        })
-      }
-    },
     Message::Window(id, window_message) => {
       let w = windows.0.borrow().get(&id).map(|w| {
+        #[cfg(windows)]
+        let focused_webview = w.focused_webview.clone();
+        #[cfg(not(windows))]
+        let focused_webview = ();
+        #[cfg(windows)]
+        let is_window_transparent = w.is_window_transparent;
+        #[cfg(not(windows))]
+        let is_window_transparent = ();
         (
           w.inner.clone(),
           w.webviews.clone(),
           w.has_children.load(Ordering::Relaxed),
           w.window_event_listeners.clone(),
+          focused_webview,
+          is_window_transparent,
         )
       });
-      if let Some((Some(window), webviews, has_children, window_event_listeners)) = w {
+      if let Some((
+        Some(window),
+        webviews,
+        has_children,
+        window_event_listeners,
+        _focused_webview,
+        _is_window_transparent,
+      )) = w
+      {
         match window_message {
           WindowMessage::AddEventListener(id, listener) => {
             window_event_listeners.lock().unwrap().insert(id, listener);
           }
 
           // Getters
-          WindowMessage::ScaleFactor(tx) => tx.send(window.scale_factor()).unwrap(),
-          WindowMessage::InnerPosition(tx) => tx
-            .send(
+          WindowMessage::ScaleFactor(tx) => {
+            let _ = tx.send(window.scale_factor());
+          }
+          WindowMessage::InnerPosition(tx) => {
+            let _ = tx.send(
               window
                 .inner_position()
-                .map(|p| PhysicalPositionWrapper(p).into())
                 .map_err(|_| Error::FailedToSendMessage),
-            )
-            .unwrap(),
-          WindowMessage::OuterPosition(tx) => tx
-            .send(
+            );
+          }
+          WindowMessage::OuterPosition(tx) => {
+            let _ = tx.send(
               window
                 .outer_position()
-                .map(|p| PhysicalPositionWrapper(p).into())
                 .map_err(|_| Error::FailedToSendMessage),
-            )
-            .unwrap(),
-          WindowMessage::InnerSize(tx) => tx
-            .send(PhysicalSizeWrapper(inner_size(&window, &webviews, has_children)).into())
-            .unwrap(),
-          WindowMessage::OuterSize(tx) => tx
-            .send(PhysicalSizeWrapper(window.outer_size()).into())
-            .unwrap(),
-          WindowMessage::IsFullscreen(tx) => tx.send(window.fullscreen().is_some()).unwrap(),
-          WindowMessage::IsMinimized(tx) => tx.send(window.is_minimized()).unwrap(),
-          WindowMessage::IsMaximized(tx) => tx.send(window.is_maximized()).unwrap(),
-          WindowMessage::IsFocused(tx) => tx.send(window.is_focused()).unwrap(),
-          WindowMessage::IsDecorated(tx) => tx.send(window.is_decorated()).unwrap(),
-          WindowMessage::IsResizable(tx) => tx.send(window.is_resizable()).unwrap(),
-          WindowMessage::IsMaximizable(tx) => tx.send(window.is_maximizable()).unwrap(),
-          WindowMessage::IsMinimizable(tx) => tx.send(window.is_minimizable()).unwrap(),
-          WindowMessage::IsClosable(tx) => tx.send(window.is_closable()).unwrap(),
-          WindowMessage::IsVisible(tx) => tx.send(window.is_visible()).unwrap(),
-          WindowMessage::Title(tx) => tx.send(window.title()).unwrap(),
-          WindowMessage::CurrentMonitor(tx) => tx.send(window.current_monitor()).unwrap(),
-          WindowMessage::PrimaryMonitor(tx) => tx.send(window.primary_monitor()).unwrap(),
+            );
+          }
+          WindowMessage::InnerSize(tx) => {
+            let _ = tx.send(inner_size(&window, &webviews, has_children));
+          }
+          WindowMessage::OuterSize(tx) => {
+            let _ = tx.send(window.outer_size());
+          }
+          WindowMessage::IsFullscreen(tx) => {
+            let _ = tx.send(window.fullscreen().is_some());
+          }
+          WindowMessage::IsMinimized(tx) => {
+            let _ = tx.send(window.is_minimized());
+          }
+          WindowMessage::IsMaximized(tx) => {
+            let _ = tx.send(window.is_maximized());
+          }
+          #[cfg(not(windows))]
+          WindowMessage::IsFocused(tx) => {
+            let _ = tx.send(window.is_focused());
+          }
+          #[cfg(windows)]
+          WindowMessage::IsFocused(tx) => {
+            let focused = if has_children {
+              // on multiwebview mode, get the focused state from cache,
+              // as the window might not have direct focus
+              matches!(
+                *_focused_webview.lock().unwrap(),
+                FocusState::WindowFocused | FocusState::WebviewFocused { .. }
+              )
+            } else {
+              window.is_focused()
+            };
+            let _ = tx.send(focused);
+          }
+          WindowMessage::IsDecorated(tx) => {
+            let _ = tx.send(window.is_decorated());
+          }
+          WindowMessage::IsResizable(tx) => {
+            let _ = tx.send(window.is_resizable());
+          }
+          WindowMessage::IsMaximizable(tx) => {
+            let _ = tx.send(window.is_maximizable());
+          }
+          WindowMessage::IsMinimizable(tx) => {
+            let _ = tx.send(window.is_minimizable());
+          }
+          WindowMessage::IsClosable(tx) => {
+            let _ = tx.send(window.is_closable());
+          }
+          WindowMessage::IsVisible(tx) => {
+            let _ = tx.send(window.is_visible());
+          }
+          WindowMessage::Title(tx) => {
+            let _ = tx.send(window.title());
+          }
+          WindowMessage::CurrentMonitor(tx) => {
+            let _ = tx.send(
+              window
+                .current_monitor()
+                .map(|m| MonitorHandleWrapper(m).into()),
+            );
+          }
+          WindowMessage::PrimaryMonitor(tx) => {
+            let _ = tx.send(
+              window
+                .primary_monitor()
+                .map(|m| MonitorHandleWrapper(m).into()),
+            );
+          }
           WindowMessage::MonitorFromPoint(tx, (x, y)) => {
-            tx.send(window.monitor_from_point(x, y)).unwrap()
+            let _ = tx.send(
+              window
+                .monitor_from_point(x, y)
+                .map(|m| MonitorHandleWrapper(m).into()),
+            );
           }
           WindowMessage::AvailableMonitors(tx) => {
-            tx.send(window.available_monitors().collect()).unwrap()
+            let _ = tx.send(
+              window
+                .available_monitors()
+                .map(|m| MonitorHandleWrapper(m).into())
+                .collect(),
+            );
           }
           #[cfg(any(
             target_os = "linux",
@@ -3429,7 +3556,9 @@ fn handle_user_message<T: UserEvent>(
             target_os = "netbsd",
             target_os = "openbsd"
           ))]
-          WindowMessage::GtkWindow(tx) => tx.send(GtkWindow(window.gtk_window().clone())).unwrap(),
+          WindowMessage::GtkWindow(tx) => {
+            let _ = tx.send(GtkWindow(window.gtk_window().clone()));
+          }
           #[cfg(any(
             target_os = "linux",
             target_os = "dragonfly",
@@ -3437,29 +3566,33 @@ fn handle_user_message<T: UserEvent>(
             target_os = "netbsd",
             target_os = "openbsd"
           ))]
-          WindowMessage::GtkBox(tx) => tx
-            .send(GtkBox(window.default_vbox().unwrap().clone()))
-            .unwrap(),
+          WindowMessage::GtkBox(tx) => {
+            let _ = tx.send(GtkBox(window.default_vbox().unwrap().clone()));
+          }
           #[cfg(target_os = "android")]
           WindowMessage::ActivityName(tx) => {
-            tx.send(window.activity_name()).unwrap();
+            let _ = tx.send(window.activity_name());
           }
           #[cfg(target_os = "ios")]
           WindowMessage::SceneIdentifier(tx) => {
-            tx.send(window.scene_identifier()).unwrap();
+            let _ = tx.send(window.scene_identifier());
           }
-          WindowMessage::RawWindowHandle(tx) => tx
-            .send(
+          WindowMessage::RawWindowHandle(tx) => {
+            let _ = tx.send(
               window
                 .window_handle()
                 .map(|h| SendRawWindowHandle(h.as_raw())),
-            )
-            .unwrap(),
-          WindowMessage::Theme(tx) => {
-            tx.send(map_theme(&window.theme())).unwrap();
+            );
           }
-          WindowMessage::IsEnabled(tx) => tx.send(window.is_enabled()).unwrap(),
-          WindowMessage::IsAlwaysOnTop(tx) => tx.send(window.is_always_on_top()).unwrap(),
+          WindowMessage::Theme(tx) => {
+            let _ = tx.send(map_theme(&window.theme()));
+          }
+          WindowMessage::IsEnabled(tx) => {
+            let _ = tx.send(window.is_enabled());
+          }
+          WindowMessage::IsAlwaysOnTop(tx) => {
+            let _ = tx.send(window.is_always_on_top());
+          }
           // Setters
           WindowMessage::Center => window.center(),
           WindowMessage::RequestUserAttention(request_type) => {
@@ -3524,13 +3657,13 @@ fn handle_user_message<T: UserEvent>(
           }
           WindowMessage::SetContentProtected(protected) => window.set_content_protection(protected),
           WindowMessage::SetSize(size) => {
-            window.set_inner_size(SizeWrapper::from(size).0);
+            window.set_inner_size(size);
           }
           WindowMessage::SetMinSize(size) => {
-            window.set_min_inner_size(size.map(|s| SizeWrapper::from(s).0));
+            window.set_min_inner_size(size);
           }
           WindowMessage::SetMaxSize(size) => {
-            window.set_max_inner_size(size.map(|s| SizeWrapper::from(s).0));
+            window.set_max_inner_size(size);
           }
           WindowMessage::SetSizeConstraints(constraints) => {
             window.set_inner_size_constraints(tao::window::WindowSizeConstraints {
@@ -3540,14 +3673,21 @@ fn handle_user_message<T: UserEvent>(
               max_height: constraints.max_height,
             });
           }
-          WindowMessage::SetPosition(position) => {
-            window.set_outer_position(PositionWrapper::from(position).0)
-          }
+          WindowMessage::SetPosition(position) => window.set_outer_position(position),
           WindowMessage::SetFullscreen(fullscreen) => {
             if fullscreen {
               window.set_fullscreen(Some(Fullscreen::Borderless(None)))
             } else {
               window.set_fullscreen(None)
+            }
+          }
+          WindowMessage::SetFullscreenOnMonitor(position) => {
+            // Not `Window::monitor_from_point`: on macOS and Linux (GTK) it takes logical
+            // coordinates, while callers pass physical ones (e.g. `Monitor::position`).
+            if let Some(monitor) =
+              find_monitor_for_position(window.available_monitors(), position.into())
+            {
+              window.set_fullscreen(Some(Fullscreen::Borderless(Some(monitor))))
             }
           }
 
@@ -3587,7 +3727,7 @@ fn handle_user_message<T: UserEvent>(
             window.set_cursor_icon(CursorIconWrapper::from(icon).0);
           }
           WindowMessage::SetCursorPosition(position) => {
-            let _ = window.set_cursor_position(PositionWrapper::from(position).0);
+            let _ = window.set_cursor_position(position);
           }
           WindowMessage::SetIgnoreCursorEvents(ignore) => {
             let _ = window.set_ignore_cursor_events(ignore);
@@ -3671,484 +3811,22 @@ fn handle_user_message<T: UserEvent>(
             window.set_theme(to_tao_theme(theme));
           }
           WindowMessage::SetBackgroundColor(color) => {
+            #[cfg(windows)]
+            if _is_window_transparent && color.is_none() {
+              window.set_background_color(Some(Color::default().into()))
+            } else {
+              window.set_background_color(color.map(Into::into))
+            }
+            #[cfg(not(windows))]
             window.set_background_color(color.map(Into::into))
           }
         }
       }
     }
-    Message::Webview(window_id, webview_id, webview_message) => {
-      #[cfg(any(
-        target_os = "macos",
-        windows,
-        target_os = "linux",
-        target_os = "dragonfly",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd"
-      ))]
-      if let WebviewMessage::Reparent(new_parent_window_id, tx) = webview_message {
-        let webview_handle = windows.0.borrow_mut().get_mut(&window_id).and_then(|w| {
-          w.webviews
-            .iter()
-            .position(|w| w.id == webview_id)
-            .map(|webview_index| w.webviews.remove(webview_index))
-        });
-
-        if let Some(webview) = webview_handle {
-          if let Some((Some(new_parent_window), new_parent_window_webviews)) = windows
-            .0
-            .borrow_mut()
-            .get_mut(&new_parent_window_id)
-            .map(|w| (w.inner.clone(), &mut w.webviews))
-          {
-            #[cfg(target_os = "macos")]
-            let reparent_result = {
-              use wry::WebViewExtMacOS;
-              webview.inner.reparent(new_parent_window.ns_window() as _)
-            };
-            #[cfg(windows)]
-            let reparent_result = { webview.inner.reparent(new_parent_window.hwnd()) };
-
-            #[cfg(any(
-              target_os = "linux",
-              target_os = "dragonfly",
-              target_os = "freebsd",
-              target_os = "netbsd",
-              target_os = "openbsd"
-            ))]
-            let reparent_result = {
-              if let Some(container) = new_parent_window.default_vbox() {
-                webview.inner.reparent(container)
-              } else {
-                Err(wry::Error::MessageSender)
-              }
-            };
-
-            match reparent_result {
-              Ok(_) => {
-                new_parent_window_webviews.push(webview);
-                tx.send(Ok(())).unwrap();
-              }
-              Err(e) => {
-                log::error!("failed to reparent webview: {e}");
-                tx.send(Err(Error::FailedToSendMessage)).unwrap();
-              }
-            }
-          }
-        } else {
-          tx.send(Err(Error::FailedToSendMessage)).unwrap();
-        }
-
-        return;
-      }
-
-      let webview_handle = windows.0.borrow().get(&window_id).map(|w| {
-        (
-          w.inner.clone(),
-          w.webviews.iter().find(|w| w.id == webview_id).cloned(),
-        )
-      });
-      if let Some((Some(window), Some(webview))) = webview_handle {
-        match webview_message {
-          WebviewMessage::WebviewEvent(_) => { /* already handled */ }
-          WebviewMessage::SynthesizedWindowEvent(_) => { /* already handled */ }
-          WebviewMessage::Reparent(_window_id, _tx) => { /* already handled */ }
-          WebviewMessage::AddEventListener(id, listener) => {
-            webview
-              .webview_event_listeners
-              .lock()
-              .unwrap()
-              .insert(id, listener);
-          }
-
-          #[cfg(all(feature = "tracing", not(target_os = "android")))]
-          WebviewMessage::EvaluateScript(script, tx, span) => {
-            let _span = span.entered();
-            if let Err(e) = webview.evaluate_script(&script) {
-              log::error!("{e}");
-            }
-            tx.send(()).unwrap();
-          }
-          #[cfg(not(all(feature = "tracing", not(target_os = "android"))))]
-          WebviewMessage::EvaluateScript(script) => {
-            if let Err(e) = webview.evaluate_script(&script) {
-              log::error!("{e}");
-            }
-          }
-          #[cfg(all(feature = "tracing", not(target_os = "android")))]
-          WebviewMessage::EvaluateScriptWithCallback(script, callback, tx, span) => {
-            let _span = span.entered();
-            if let Err(e) = webview.evaluate_script_with_callback(&script, callback) {
-              log::error!("{e}");
-            }
-            tx.send(()).unwrap();
-          }
-          #[cfg(not(all(feature = "tracing", not(target_os = "android"))))]
-          WebviewMessage::EvaluateScriptWithCallback(script, callback) => {
-            if let Err(e) = webview.evaluate_script_with_callback(&script, callback) {
-              log::error!("{e}");
-            }
-          }
-          WebviewMessage::Navigate(url) => {
-            if let Err(e) = webview.load_url(url.as_str()) {
-              log::error!("failed to navigate to url {}: {}", url, e);
-            }
-          }
-          WebviewMessage::Reload => {
-            if let Err(e) = webview.reload() {
-              log::error!("failed to reload: {e}");
-            }
-          }
-          WebviewMessage::Show => {
-            if let Err(e) = webview.set_visible(true) {
-              log::error!("failed to change webview visibility: {e}");
-            }
-          }
-          WebviewMessage::Hide => {
-            if let Err(e) = webview.set_visible(false) {
-              log::error!("failed to change webview visibility: {e}");
-            }
-          }
-          WebviewMessage::Print => {
-            let _ = webview.print();
-          }
-          WebviewMessage::Close => {
-            #[allow(unknown_lints, clippy::manual_inspect)]
-            windows.0.borrow_mut().get_mut(&window_id).map(|window| {
-              if let Some(i) = window.webviews.iter().position(|w| w.id == webview.id) {
-                window.webviews.remove(i);
-              }
-              window
-            });
-          }
-          WebviewMessage::SetBounds(bounds) => {
-            let bounds: RectWrapper = bounds.into();
-            let bounds = bounds.0;
-
-            if let Some(b) = &mut *webview.bounds.lock().unwrap() {
-              let scale_factor = window.scale_factor();
-              let size = bounds.size.to_logical::<f32>(scale_factor);
-              let position = bounds.position.to_logical::<f32>(scale_factor);
-              let window_size = window.inner_size().to_logical::<f32>(scale_factor);
-              b.width_rate = size.width / window_size.width;
-              b.height_rate = size.height / window_size.height;
-              b.x_rate = position.x / window_size.width;
-              b.y_rate = position.y / window_size.height;
-            }
-
-            if let Err(e) = webview.set_bounds(bounds) {
-              log::error!("failed to set webview size: {e}");
-            }
-          }
-          WebviewMessage::SetSize(size) => match webview.bounds() {
-            Ok(mut bounds) => {
-              bounds.size = size;
-
-              let scale_factor = window.scale_factor();
-              let size = size.to_logical::<f32>(scale_factor);
-
-              if let Some(b) = &mut *webview.bounds.lock().unwrap() {
-                let window_size = window.inner_size().to_logical::<f32>(scale_factor);
-                b.width_rate = size.width / window_size.width;
-                b.height_rate = size.height / window_size.height;
-              }
-
-              if let Err(e) = webview.set_bounds(bounds) {
-                log::error!("failed to set webview size: {e}");
-              }
-            }
-            Err(e) => {
-              log::error!("failed to get webview bounds: {e}");
-            }
-          },
-          WebviewMessage::SetPosition(position) => match webview.bounds() {
-            Ok(mut bounds) => {
-              bounds.position = position;
-
-              let scale_factor = window.scale_factor();
-              let position = position.to_logical::<f32>(scale_factor);
-
-              if let Some(b) = &mut *webview.bounds.lock().unwrap() {
-                let window_size = window.inner_size().to_logical::<f32>(scale_factor);
-                b.x_rate = position.x / window_size.width;
-                b.y_rate = position.y / window_size.height;
-              }
-
-              if let Err(e) = webview.set_bounds(bounds) {
-                log::error!("failed to set webview position: {e}");
-              }
-            }
-            Err(e) => {
-              log::error!("failed to get webview bounds: {e}");
-            }
-          },
-          WebviewMessage::SetZoom(scale_factor) => {
-            if let Err(e) = webview.zoom(scale_factor) {
-              log::error!("failed to set webview zoom: {e}");
-            }
-          }
-          WebviewMessage::SetBackgroundColor(color) => {
-            if let Err(e) =
-              webview.set_background_color(color.map(Into::into).unwrap_or((255, 255, 255, 255)))
-            {
-              log::error!("failed to set webview background color: {e}");
-            }
-          }
-          WebviewMessage::ClearAllBrowsingData => {
-            if let Err(e) = webview.clear_all_browsing_data() {
-              log::error!("failed to clear webview browsing data: {e}");
-            }
-          }
-          // Getters
-          WebviewMessage::Url(tx) => {
-            tx.send(
-              webview
-                .url()
-                .map(|u| u.parse().expect("invalid webview URL"))
-                .map_err(|_| Error::FailedToSendMessage),
-            )
-            .unwrap();
-          }
-
-          WebviewMessage::Cookies(tx) => {
-            tx.send(webview.cookies().map_err(|_| Error::FailedToSendMessage))
-              .unwrap();
-          }
-
-          WebviewMessage::SetCookie(cookie) => {
-            if let Err(e) = webview.set_cookie(&cookie) {
-              log::error!("failed to set webview cookie: {e}");
-            }
-          }
-
-          WebviewMessage::DeleteCookie(cookie) => {
-            if let Err(e) = webview.delete_cookie(&cookie) {
-              log::error!("failed to delete webview cookie: {e}");
-            }
-          }
-
-          WebviewMessage::CookiesForUrl(url, tx) => {
-            let webview_cookies = webview
-              .cookies_for_url(url.as_str())
-              .map_err(|_| Error::FailedToSendMessage);
-            tx.send(webview_cookies).unwrap();
-          }
-
-          WebviewMessage::Bounds(tx) => {
-            tx.send(
-              webview
-                .bounds()
-                .map(|bounds| tauri_runtime::dpi::Rect {
-                  size: bounds.size,
-                  position: bounds.position,
-                })
-                .map_err(|_| Error::FailedToSendMessage),
-            )
-            .unwrap();
-          }
-          WebviewMessage::Position(tx) => {
-            tx.send(
-              webview
-                .bounds()
-                .map(|bounds| bounds.position.to_physical(window.scale_factor()))
-                .map_err(|_| Error::FailedToSendMessage),
-            )
-            .unwrap();
-          }
-          WebviewMessage::Size(tx) => {
-            tx.send(
-              webview
-                .bounds()
-                .map(|bounds| bounds.size.to_physical(window.scale_factor()))
-                .map_err(|_| Error::FailedToSendMessage),
-            )
-            .unwrap();
-          }
-          WebviewMessage::SetFocus => {
-            if let Err(e) = webview.focus() {
-              log::error!("failed to focus webview: {e}");
-            }
-          }
-          WebviewMessage::SetAutoResize(auto_resize) => match webview.bounds() {
-            Ok(bounds) => {
-              let scale_factor = window.scale_factor();
-              let window_size = window.inner_size().to_logical::<f32>(scale_factor);
-              *webview.bounds.lock().unwrap() = if auto_resize {
-                let size = bounds.size.to_logical::<f32>(scale_factor);
-                let position = bounds.position.to_logical::<f32>(scale_factor);
-                Some(WebviewBounds {
-                  x_rate: position.x / window_size.width,
-                  y_rate: position.y / window_size.height,
-                  width_rate: size.width / window_size.width,
-                  height_rate: size.height / window_size.height,
-                })
-              } else {
-                None
-              };
-            }
-            Err(e) => {
-              log::error!("failed to get webview bounds: {e}");
-            }
-          },
-          WebviewMessage::WithWebview(f) => {
-            #[cfg(any(
-              target_os = "linux",
-              target_os = "dragonfly",
-              target_os = "freebsd",
-              target_os = "netbsd",
-              target_os = "openbsd"
-            ))]
-            {
-              f(webview.webview());
-            }
-            #[cfg(target_os = "macos")]
-            {
-              use wry::WebViewExtMacOS;
-              f(Webview {
-                webview: Retained::into_raw(webview.webview()) as *mut objc2::runtime::AnyObject
-                  as *mut std::ffi::c_void,
-                manager: Retained::into_raw(webview.manager()) as *mut objc2::runtime::AnyObject
-                  as *mut std::ffi::c_void,
-                ns_window: Retained::into_raw(webview.ns_window()) as *mut objc2::runtime::AnyObject
-                  as *mut std::ffi::c_void,
-              });
-            }
-            #[cfg(target_os = "ios")]
-            {
-              use wry::WebViewExtIOS;
-
-              f(Webview {
-                webview: Retained::into_raw(webview.inner.webview())
-                  as *mut objc2::runtime::AnyObject
-                  as *mut std::ffi::c_void,
-                manager: Retained::into_raw(webview.inner.manager())
-                  as *mut objc2::runtime::AnyObject
-                  as *mut std::ffi::c_void,
-                view_controller: window.ui_view_controller(),
-              });
-            }
-            #[cfg(windows)]
-            {
-              f(Webview {
-                controller: webview.controller(),
-                environment: webview.environment(),
-              });
-            }
-            #[cfg(target_os = "android")]
-            {
-              f(webview.handle())
-            }
-          }
-          #[cfg(any(debug_assertions, feature = "devtools"))]
-          WebviewMessage::OpenDevTools => {
-            webview.open_devtools();
-          }
-          #[cfg(any(debug_assertions, feature = "devtools"))]
-          WebviewMessage::CloseDevTools => {
-            webview.close_devtools();
-          }
-          #[cfg(any(debug_assertions, feature = "devtools"))]
-          WebviewMessage::IsDevToolsOpen(tx) => {
-            tx.send(webview.is_devtools_open()).unwrap();
-          }
-        }
-      }
-    }
-    Message::CreateWebview(window_id, handler) => {
-      let window = windows
-        .0
-        .borrow()
-        .get(&window_id)
-        .map(|w| (w.inner.clone(), w.focused_webview.clone()));
-      if let Some((Some(window), focused_webview)) = window {
-        match handler(&window, CreateWebviewOptions { focused_webview }) {
-          Ok(webview) => {
-            if let Some(w) = windows.0.borrow_mut().get_mut(&window_id) {
-              w.webviews.push(webview);
-              w.has_children.store(true, Ordering::Relaxed);
-            }
-          }
-          Err(e) => {
-            log::error!("{e}");
-          }
-        }
-      }
-    }
-    Message::CreateWindow(window_id, handler) => match handler(event_loop) {
-      Ok(webview) => {
-        windows.0.borrow_mut().insert(window_id, webview);
-      }
-      Err(e) => {
-        log::error!("{e}");
-      }
-    },
-    Message::CreateRawWindow(window_id, handler, sender) => {
-      let (label, builder) = handler();
-
-      #[cfg(windows)]
-      let background_color = builder.window.background_color;
-      #[cfg(windows)]
-      let is_window_transparent = builder.window.transparent;
-
-      if let Ok(window) = builder.build(event_loop) {
-        window_id_map.insert(window.id(), window_id);
-
-        let window = Arc::new(window);
-
-        #[cfg(windows)]
-        let surface = if is_window_transparent {
-          if let Ok(context) = softbuffer::Context::new(window.clone()) {
-            if let Ok(mut surface) = softbuffer::Surface::new(&context, window.clone()) {
-              window.draw_surface(&mut surface, background_color);
-              Some(surface)
-            } else {
-              None
-            }
-          } else {
-            None
-          }
-        } else {
-          None
-        };
-
-        windows.0.borrow_mut().insert(
-          window_id,
-          WindowWrapper {
-            label,
-            has_children: AtomicBool::new(false),
-            inner: Some(window.clone()),
-            window_event_listeners: Default::default(),
-            webviews: Vec::new(),
-            #[cfg(windows)]
-            background_color,
-            #[cfg(windows)]
-            is_window_transparent,
-            #[cfg(windows)]
-            surface,
-            focused_webview: Default::default(),
-          },
-        );
-        sender.send(Ok(Arc::downgrade(&window))).unwrap();
-      } else {
-        sender.send(Err(Error::CreateWindow)).unwrap();
-      }
-    }
+    Message::WebviewEvent(..) => { /* already handled */ }
+    Message::SynthesizedWindowEvent(..) => { /* already handled */ }
 
     Message::UserEvent(_) => (),
-    Message::EventLoopWindowTarget(message) => match message {
-      EventLoopWindowTargetMessage::CursorPosition(sender) => {
-        let pos = event_loop
-          .cursor_position()
-          .map_err(|_| Error::FailedToSendMessage);
-        sender.send(pos).unwrap();
-      }
-      EventLoopWindowTargetMessage::SetTheme(theme) => {
-        event_loop.set_theme(to_tao_theme(theme));
-      }
-      EventLoopWindowTargetMessage::SetDeviceEventFilter(filter) => {
-        event_loop.set_device_event_filter(DeviceEventFilterWrapper::from(filter).0);
-      }
-    },
   }
 }
 
@@ -4186,33 +3864,12 @@ fn handle_event_loop<T: UserEvent>(
       callback(RunEvent::Exit);
     }
 
-    #[cfg(windows)]
-    Event::RedrawRequested(id) => {
-      if let Some(window_id) = window_id_map.get(&id) {
-        let mut windows_ref = windows.0.borrow_mut();
-        if let Some(window) = windows_ref.get_mut(&window_id) {
-          if window.is_window_transparent {
-            let background_color = window.background_color;
-            if let Some(surface) = &mut window.surface {
-              if let Some(window) = &window.inner {
-                window.draw_surface(surface, background_color);
-              }
-            }
-          }
-        }
-      }
-    }
-
     #[cfg(feature = "tracing")]
     Event::RedrawEventsCleared => {
       active_tracing_spans.remove_window_draw();
     }
 
-    Event::UserEvent(Message::Webview(
-      window_id,
-      webview_id,
-      WebviewMessage::WebviewEvent(event),
-    )) => {
+    Event::UserEvent(Message::WebviewEvent(window_id, webview_id, event)) => {
       let windows_ref = windows.0.borrow();
       if let Some(window) = windows_ref.get(&window_id) {
         if let Some(webview) = window.webviews.iter().find(|w| w.id == webview_id) {
@@ -4234,11 +3891,7 @@ fn handle_event_loop<T: UserEvent>(
       }
     }
 
-    Event::UserEvent(Message::Webview(
-      window_id,
-      _webview_id,
-      WebviewMessage::SynthesizedWindowEvent(event),
-    )) => {
+    Event::UserEvent(Message::SynthesizedWindowEvent(window_id, event)) => {
       if let Some(event) = WindowEventWrapper::from(event).0 {
         let windows_ref = windows.0.borrow();
         let window = windows_ref.get(&window_id);
@@ -4333,16 +3986,18 @@ fn handle_event_loop<T: UserEvent>(
             {
               let size = size.to_logical::<f32>(window.scale_factor());
               for webview in webviews {
-                if let Some(b) = &*webview.bounds.lock().unwrap() {
-                  if let Err(e) = webview.set_bounds(wry::Rect {
-                    position: LogicalPosition::new(size.width * b.x_rate, size.height * b.y_rate)
-                      .into(),
-                    size: LogicalSize::new(size.width * b.width_rate, size.height * b.height_rate)
-                      .into(),
-                  }) {
-                    log::error!("failed to autoresize webview: {e}");
-                  }
+                #[cfg(any(
+                  target_os = "linux",
+                  target_os = "dragonfly",
+                  target_os = "freebsd",
+                  target_os = "netbsd",
+                  target_os = "openbsd"
+                ))]
+                // GTK gives the webviews their own room, see `size_to_room`
+                if window::allocated_room(&webview.webview()).is_some() {
+                  continue;
                 }
+                webview.resize_in(size);
               }
             }
           }
@@ -4362,7 +4017,7 @@ fn handle_event_loop<T: UserEvent>(
         let should_prevent = matches!(recv, Ok(ExitRequestedEventAction::Prevent));
 
         if !should_prevent {
-          *control_flow = ControlFlow::Exit;
+          *control_flow = ControlFlow::ExitWithCode(code);
         }
       }
       Message::Window(id, WindowMessage::Close) => {
@@ -4373,14 +4028,7 @@ fn handle_event_loop<T: UserEvent>(
       }
       Message::UserEvent(t) => callback(RunEvent::UserEvent(t)),
       message => {
-        handle_user_message(
-          event_loop,
-          message,
-          UserMessageContext {
-            window_id_map,
-            windows,
-          },
-        );
+        handle_user_message(event_loop, message, windows);
       }
     },
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
@@ -4398,38 +4046,15 @@ fn handle_event_loop<T: UserEvent>(
     Event::SceneRequested { scene, options } => {
       callback(RunEvent::SceneRequested { scene, options });
     }
-    #[cfg(mobile)]
-    e @ Event::Resumed | e @ Event::Suspended => {
-      let event = match e {
-        Event::Resumed => WindowEvent::Resumed,
-        Event::Suspended => WindowEvent::Suspended,
-        _ => unreachable!(),
-      };
-
-      // Collect the per-window listener handles and release the `windows`
-      // borrow before dispatching: handlers and the `RunEvent` callback may
-      // create or close windows (`windows.0.borrow_mut()`), which would panic
-      // the `RefCell` if we held the borrow across them. The desktop
-      // `WindowEvent` branches drop the borrow before dispatching for the same
-      // reason; this mobile `Resumed`/`Suspended` branch was the exception.
-      let targets = windows
-        .0
-        .borrow()
-        .values()
-        .map(|w| (w.label.clone(), w.window_event_listeners.clone()))
-        .collect::<Vec<_>>();
-
-      for (label, window_event_listeners) in targets {
-        let listeners = window_event_listeners.lock().unwrap();
-        for handler in listeners.values() {
-          handler(&event);
-        }
-
-        callback(RunEvent::WindowEvent {
-          label,
-          event: event.clone(),
-        });
-      }
+    #[cfg(target_os = "android")]
+    Event::ActivityRequested {
+      activity_id,
+      activity_name,
+    } => {
+      callback(RunEvent::ActivityRequested {
+        activity_id,
+        activity_name,
+      });
     }
     _ => (),
   }
@@ -4438,7 +4063,7 @@ fn handle_event_loop<T: UserEvent>(
 fn on_close_requested<'a, T: UserEvent>(
   callback: &'a mut (dyn FnMut(RunEvent<T>) + 'static),
   window_id: WindowId,
-  windows: Arc<WindowsStore>,
+  windows: &WindowsStore,
 ) {
   let (tx, rx) = channel();
   let windows_ref = windows.0.borrow();
@@ -4466,11 +4091,9 @@ fn on_close_requested<'a, T: UserEvent>(
   }
 }
 
-fn on_window_close(window_id: WindowId, windows: Arc<WindowsStore>) {
+fn on_window_close(window_id: WindowId, windows: &WindowsStore) {
   if let Some(window_wrapper) = windows.0.borrow_mut().get_mut(&window_id) {
     window_wrapper.inner = None;
-    #[cfg(windows)]
-    window_wrapper.surface.take();
   }
 }
 
@@ -4517,8 +4140,6 @@ fn create_window<T: UserEvent, F: Fn(RawWindow) + Send + 'static>(
   let window_event_listeners = WindowEventListeners::default();
 
   #[cfg(windows)]
-  let background_color = window_builder.inner.window.background_color;
-  #[cfg(windows)]
   let is_window_transparent = window_builder.inner.window.transparent;
 
   #[cfg(target_os = "macos")]
@@ -4544,7 +4165,7 @@ fn create_window<T: UserEvent, F: Fn(RawWindow) + Send + 'static>(
         .inner
         .window
         .inner_size
-        .unwrap_or_else(|| TaoPhysicalSize::new(800, 600).into());
+        .unwrap_or_else(|| PhysicalSize::new(800, 600).into());
       let mut inner_size = window_builder
         .inner
         .window
@@ -4677,7 +4298,25 @@ fn create_window<T: UserEvent, F: Fn(RawWindow) + Send + 'static>(
 
   let mut webviews = Vec::new();
 
-  let focused_webview = Arc::new(Mutex::new(None));
+  #[cfg(windows)]
+  let focused_webview = Arc::new(Mutex::new(FocusState::default()));
+
+  #[cfg(feature = "unstable")]
+  let has_children = webview.is_some();
+  #[cfg(not(feature = "unstable"))]
+  let has_children = false;
+
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+  ))]
+  let gtk_fixed = window::add_webview_container(&window, {
+    let windows = context.main_thread.windows.clone();
+    move |room| size_to_room(&windows, window_id, Some(room))
+  });
 
   if let Some(webview) = webview {
     webviews.push(create_webview(
@@ -4690,40 +4329,38 @@ fn create_window<T: UserEvent, F: Fn(RawWindow) + Send + 'static>(
       webview_id,
       context,
       webview,
+      #[cfg(windows)]
       focused_webview.clone(),
+      #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+      ))]
+      gtk_fixed.as_ref(),
     )?);
   }
 
   let window = Arc::new(window);
 
-  #[cfg(windows)]
-  let surface = if is_window_transparent {
-    if let Ok(context) = softbuffer::Context::new(window.clone()) {
-      if let Ok(mut surface) = softbuffer::Surface::new(&context, window.clone()) {
-        window.draw_surface(&mut surface, background_color);
-        Some(surface)
-      } else {
-        None
-      }
-    } else {
-      None
-    }
-  } else {
-    None
-  };
-
   Ok(WindowWrapper {
     label,
-    has_children: AtomicBool::new(false),
+    has_children: AtomicBool::new(has_children),
     inner: Some(window),
     webviews,
     window_event_listeners,
-    #[cfg(windows)]
-    background_color,
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    gtk_fixed,
     #[cfg(windows)]
     is_window_transparent,
     #[cfg(windows)]
-    surface,
     focused_webview,
   })
 }
@@ -4745,6 +4382,62 @@ struct WebviewBounds {
   height_rate: f32,
 }
 
+impl WebviewWrapper {
+  /// The size that the bounds of this webview are shares of: the room that GTK gives it on Linux,
+  /// the inner size of the window elsewhere.
+  fn room(&self, window: &Window) -> LogicalSize<f32> {
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    if let Some(room) = window::room(window, &self.webview()) {
+      return room;
+    }
+    window.inner_size().to_logical(window.scale_factor())
+  }
+
+  /// Sizes this webview to its share of `room`, if it resizes with the window.
+  fn resize_in(&self, room: LogicalSize<f32>) {
+    if let Some(b) = &*self.bounds.lock().unwrap() {
+      if let Err(e) = self.set_bounds(wry::Rect {
+        position: LogicalPosition::new(room.width * b.x_rate, room.height * b.y_rate).into(),
+        size: LogicalSize::new(room.width * b.width_rate, room.height * b.height_rate).into(),
+      }) {
+        log::error!("failed to autoresize webview: {e}");
+      }
+    }
+  }
+}
+
+/// Sizes the webviews of the window `window_id` that resize with it to `room`, or to the room that
+/// GTK gives them now if it is `None`. The room changes with the menu bar and, on Wayland, with the
+/// client-side decorations, which the size of the window does not say.
+#[cfg(any(
+  target_os = "linux",
+  target_os = "dragonfly",
+  target_os = "freebsd",
+  target_os = "netbsd",
+  target_os = "openbsd"
+))]
+fn size_to_room(windows: &Arc<WindowsStore>, window_id: WindowId, room: Option<LogicalSize<f32>>) {
+  let Ok(store) = windows.0.try_borrow() else {
+    // GTK allocated the room while the store was in use: do it from the main loop
+    let windows = windows.clone();
+    gtk::glib::idle_add_local_once(move || size_to_room(&windows, window_id, None));
+    return;
+  };
+  if let Some(window) = store.get(&window_id) {
+    for webview in &window.webviews {
+      if let Some(room) = room.or_else(|| window::allocated_room(&webview.webview())) {
+        webview.resize_in(room);
+      }
+    }
+  }
+}
+
 fn create_webview<T: UserEvent>(
   kind: WebviewKind,
   window: &Window,
@@ -4752,7 +4445,15 @@ fn create_webview<T: UserEvent>(
   id: WebviewId,
   context: &Context<T>,
   pending: PendingWebview<T, Wry<T>>,
-  #[allow(unused_variables)] focused_webview: Arc<Mutex<Option<String>>>,
+  #[cfg(windows)] focused_webview: Arc<Mutex<FocusState>>,
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+  ))]
+  gtk_fixed: Option<&gtk::Fixed>,
 ) -> Result<WebviewWrapper> {
   if !context.webview_runtime_installed {
     #[cfg(all(not(debug_assertions), windows))]
@@ -4837,6 +4538,12 @@ You may have it installed on another user account, but it is not available for t
     webview_builder = webview_builder.with_https_scheme(webview_attributes.use_https_scheme);
   }
 
+  #[cfg(target_os = "android")]
+  if let Some(hostname) = webview_attributes.android_tauri_protocol_hostname {
+    webview_builder =
+      webview_builder.with_custom_protocol_host("tauri".into(), hostname.to_string());
+  }
+
   if let Some(background_throttling) = webview_attributes.background_throttling {
     webview_builder = webview_builder.with_background_throttling(match background_throttling {
       tauri_utils::config::BackgroundThrottlingPolicy::Disabled => {
@@ -4885,13 +4592,14 @@ You may have it installed on another user account, but it is not available for t
         _ => unimplemented!(),
       };
 
+      let window_id = *window_id_.lock().unwrap();
       let message = if kind == WebviewKind::WindowContent {
-        WebviewMessage::SynthesizedWindowEvent(SynthesizedWindowEvent::DragDrop(event))
+        Message::SynthesizedWindowEvent(window_id, SynthesizedWindowEvent::DragDrop(event))
       } else {
-        WebviewMessage::WebviewEvent(WebviewEvent::DragDrop(event))
+        Message::WebviewEvent(window_id, id, WebviewEvent::DragDrop(event))
       };
 
-      let _ = proxy.send_event(Message::Webview(*window_id_.lock().unwrap(), id, message));
+      let _ = proxy.send_event(message);
       true
     });
   }
@@ -4909,6 +4617,11 @@ You may have it installed on another user account, but it is not available for t
     #[cfg(desktop)]
     let context = context.clone();
     webview_builder = webview_builder.with_new_window_req_handler(move |url, features| {
+      let url = if url.is_empty() {
+        "about:blank"
+      } else {
+        url.as_str()
+      };
       let Ok(url) = url.parse() else {
         return wry::NewWindowResponse::Deny;
       };
@@ -4967,6 +4680,14 @@ You may have it installed on another user account, but it is not available for t
       webview_builder.with_document_title_changed_handler(document_title_changed_handler)
   }
 
+  if let Some(permission_request_handler) = pending.permission_request_handler {
+    webview_builder = webview_builder.with_permission_handler(move |kind| {
+      let kind = webview_permissions::from_wry_permission_kind(kind);
+      let response = permission_request_handler(kind);
+      webview_permissions::to_wry_permission_response(response)
+    });
+  }
+
   let webview_bounds = if let Some(bounds) = webview_attributes.bounds {
     let bounds: RectWrapper = bounds.into();
     let bounds = bounds.0;
@@ -4978,6 +4699,16 @@ You may have it installed on another user account, but it is not available for t
     webview_builder = webview_builder.with_bounds(bounds);
 
     let window_size = window.inner_size().to_logical::<f32>(scale_factor);
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    let window_size = gtk_fixed
+      .and_then(|fixed| window::room(window, fixed))
+      .unwrap_or(window_size);
 
     if webview_attributes.auto_resize {
       Some(WebviewBounds {
@@ -5077,7 +4808,8 @@ You may have it installed on another user account, but it is not available for t
   #[cfg(windows)]
   {
     webview_builder = webview_builder
-      .with_browser_extensions_enabled(webview_attributes.browser_extensions_enabled);
+      .with_browser_extensions_enabled(webview_attributes.browser_extensions_enabled)
+      .with_browser_accelerator_keys(webview_attributes.browser_accelerator_keys);
   }
 
   #[cfg(any(
@@ -5109,8 +4841,11 @@ You may have it installed on another user account, but it is not available for t
 
   #[cfg(any(target_os = "macos", target_os = "ios"))]
   {
-    if let Some(data_store_identifier) = &webview_attributes.data_store_identifier {
-      webview_builder = webview_builder.with_data_store_identifier(*data_store_identifier);
+    if let Some(profile_identifier) = webview_attributes
+      .profile_identifier
+      .or(webview_attributes.data_store_identifier)
+    {
+      webview_builder = webview_builder.with_data_store_identifier(profile_identifier);
     }
 
     webview_builder =
@@ -5146,8 +4881,26 @@ You may have it installed on another user account, but it is not available for t
     }
   }
 
+  // Windows: use `profile_identifier` as a WebView2 named profile. Webviews that
+  // share the same data directory but use different identifiers get fully isolated
+  // cookies/storage while sharing one browser process.
+  // The deprecated `data_store_identifier` is intentionally not used here, so apps that
+  // already set it don't silently move to a new, empty profile.
+  // See https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/multi-profile-support
+  #[cfg(windows)]
+  {
+    if let Some(profile_identifier) = &webview_attributes.profile_identifier {
+      webview_builder =
+        webview_builder.with_profile_name(webview2_profile::profile_name(profile_identifier));
+    }
+  }
+
   #[cfg(target_os = "ios")]
   {
+    webview_builder = webview_builder.with_limit_navigations_to_app_bound_domains(
+      webview_attributes.limit_navigations_to_app_bound_domains,
+    );
+
     if let Some(input_accessory_view_builder) = webview_attributes.input_accessory_view_builder {
       webview_builder = webview_builder
         .with_input_accessory_view_builder(move |webview| input_accessory_view_builder.0(webview));
@@ -5161,8 +4914,12 @@ You may have it installed on another user account, but it is not available for t
     }
   }
 
+  #[cfg(windows)]
+  let window_id_for_ipc = window_id.clone();
+  #[cfg(not(windows))]
+  let window_id_for_ipc = window_id;
   webview_builder = webview_builder.with_ipc_handler(create_ipc_handler(
-    window_id.clone(),
+    window_id_for_ipc,
     id,
     context.clone(),
     label.clone(),
@@ -5242,11 +4999,12 @@ You may have it installed on another user account, but it is not available for t
       target_os = "ios",
       target_os = "android"
     )))]
-    WebviewKind::WindowChild => {
-      // only way to account for menu bar height, and also works for multiwebviews :)
-      let vbox = window.default_vbox().unwrap();
-      webview_builder.build_gtk(vbox)
-    }
+    WebviewKind::WindowChild => match gtk_fixed {
+      // the container puts each webview at its bounds, a box would stack them
+      Some(fixed) => webview_builder.build_gtk(fixed),
+      // only way to account for menu bar height
+      None => webview_builder.build_gtk(window.default_vbox().unwrap()),
+    },
     #[cfg(any(
       target_os = "windows",
       target_os = "macos",
@@ -5295,66 +5053,16 @@ You may have it installed on another user account, but it is not available for t
   #[cfg(windows)]
   {
     let controller = webview.controller();
-    let proxy_clone = context.proxy.clone();
-    let window_id_ = window_id.clone();
     let mut token = 0;
-    unsafe {
-      let label_ = label.clone();
-      let focused_webview_ = focused_webview.clone();
-      controller.add_GotFocus(
-        &FocusChangedEventHandler::create(Box::new(move |_, _| {
-          let mut focused_webview = focused_webview_.lock().unwrap();
-          // when using multiwebview mode, we should check if the focus change is actually a "webview focus change"
-          // instead of a window focus change (here we're patching window events, so we only care about the actual window changing focus)
-          let already_focused = focused_webview.is_some();
-          focused_webview.replace(label_.clone());
 
-          if !already_focused {
-            let _ = proxy_clone.send_event(Message::Webview(
-              *window_id_.lock().unwrap(),
-              id,
-              WebviewMessage::SynthesizedWindowEvent(SynthesizedWindowEvent::Focused(true)),
-            ));
-          }
-          Ok(())
-        })),
-        &mut token,
-      )
-    }
-    .unwrap();
-    unsafe {
-      let label_ = label.clone();
-      let window_id_ = window_id.clone();
-      let proxy_clone = context.proxy.clone();
-      controller.add_LostFocus(
-        &FocusChangedEventHandler::create(Box::new(move |_, _| {
-          let mut focused_webview = focused_webview.lock().unwrap();
-          // when using multiwebview mode, we should handle webview focus changes
-          // so we check is the currently focused webview matches this webview's
-          // (in this case, it means we lost the window focus)
-          //
-          // on multiwebview mode if we change focus to a different webview
-          // we get the gotFocus event of the other webview before the lostFocus
-          // so this check makes sense
-          let lost_window_focus = focused_webview.as_ref().map_or(true, |w| w == &label_);
-          // TODO: Use `is_none_or` instead when MSRV gets raised above 1.82
-          // let lost_window_focus = focused_webview.as_ref().is_none_or(|t| t == &label_);
-
-          if lost_window_focus {
-            // only reset when we lost window focus - otherwise some other webview is focused
-            *focused_webview = None;
-            let _ = proxy_clone.send_event(Message::Webview(
-              *window_id_.lock().unwrap(),
-              id,
-              WebviewMessage::SynthesizedWindowEvent(SynthesizedWindowEvent::Focused(false)),
-            ));
-          }
-          Ok(())
-        })),
-        &mut token,
-      )
-    }
-    .unwrap();
+    add_focus_change_listeners(
+      window_id.clone(),
+      context.proxy.clone(),
+      focused_webview,
+      label.clone(),
+      &controller,
+      &mut token,
+    );
 
     if let Ok(webview) = unsafe { controller.CoreWebView2() } {
       let proxy_clone = context.proxy.clone();
@@ -5422,13 +5130,13 @@ fn inner_size(
   window: &Window,
   webviews: &[WebviewWrapper],
   has_children: bool,
-) -> TaoPhysicalSize<u32> {
+) -> PhysicalSize<u32> {
   if !has_children && !webviews.is_empty() {
     use wry::WebViewExtMacOS;
     let webview = webviews.first().unwrap();
     let view = unsafe { Retained::cast_unchecked::<objc2_app_kit::NSView>(webview.webview()) };
     let view_frame = view.frame();
-    let logical: TaoLogicalSize<f64> = (view_frame.size.width, view_frame.size.height).into();
+    let logical: LogicalSize<f64> = (view_frame.size.width, view_frame.size.height).into();
     return logical.to_physical(window.scale_factor());
   }
 
@@ -5441,7 +5149,7 @@ fn inner_size(
   window: &Window,
   webviews: &[WebviewWrapper],
   has_children: bool,
-) -> TaoPhysicalSize<u32> {
+) -> PhysicalSize<u32> {
   window.inner_size()
 }
 
@@ -5450,5 +5158,87 @@ fn to_tao_theme(theme: Option<Theme>) -> Option<TaoTheme> {
     Some(Theme::Light) => Some(TaoTheme::Light),
     Some(Theme::Dark) => Some(TaoTheme::Dark),
     _ => None,
+  }
+}
+
+/// Used to prevent duplicated [`WindowEvent::Focused`] events,
+/// and to track last focused webview in multi-webview mode for us to restore webview focuses
+#[cfg(windows)]
+fn add_focus_change_listeners<T: UserEvent>(
+  window_id: Arc<Mutex<WindowId>>,
+  proxy: TaoEventLoopProxy<Message<T>>,
+  focused_webview: Arc<Mutex<FocusState>>,
+  label: String,
+  controller: &ICoreWebView2Controller,
+  token: &mut i64,
+) {
+  let label_ = label.clone();
+  let window_id_ = window_id.clone();
+  let proxy_clone = proxy.clone();
+  let focused_webview_ = focused_webview.clone();
+  if let Err(error) = unsafe {
+    controller.add_GotFocus(
+      &FocusChangedEventHandler::create(Box::new(move |_, _| {
+        let mut focused_webview = focused_webview_.lock().unwrap();
+        // when using multiwebview mode, we should check if the focus change is actually a "webview focus change"
+        // instead of a window focus change (here we're patching window events, so we only care about the actual window changing focus)
+        let already_focused = matches!(
+          *focused_webview,
+          FocusState::WindowFocused | FocusState::WebviewFocused { .. }
+        );
+        *focused_webview = FocusState::WebviewFocused {
+          webview_label: label_.clone(),
+        };
+
+        if !already_focused {
+          let _ = proxy_clone.send_event(Message::SynthesizedWindowEvent(
+            *window_id_.lock().unwrap(),
+            SynthesizedWindowEvent::Focused(true),
+          ));
+        }
+        Ok(())
+      })),
+      token,
+    )
+  } {
+    log::error!(
+      "Failed to attach WebView2 `add_GotFocus` handler, `WindowEvent::Focused` will not be sent: {error}"
+    );
+    return;
+  }
+
+  if let Err(error) = unsafe {
+    controller.add_LostFocus(
+      &FocusChangedEventHandler::create(Box::new(move |_, _| {
+        let mut focused_webview = focused_webview.lock().unwrap();
+        // when using multiwebview mode, we should handle webview focus changes
+        // so we check is the currently focused webview matches this webview's
+        // (in this case, it means we lost the window focus)
+        //
+        // on multiwebview mode if we change focus to a different webview
+        // we get the gotFocus event of the other webview before the lostFocus
+        // so this check makes sense
+        if let FocusState::WebviewFocused { ref webview_label } = *focused_webview {
+          let lost_window_focus = webview_label == &label;
+          if lost_window_focus {
+            // only reset when we lost window focus - otherwise some other webview is focused
+            *focused_webview = FocusState::Blured {
+              last_focused_webview_label: Some(label.clone()),
+            };
+            let _ = proxy.send_event(Message::SynthesizedWindowEvent(
+              *window_id.lock().unwrap(),
+              SynthesizedWindowEvent::Focused(false),
+            ));
+          }
+        }
+
+        Ok(())
+      })),
+      token,
+    )
+  } {
+    log::error!(
+      "Failed to attach WebView2 `add_LostFocus` handler, `WindowEvent::Focused` will not be sent: {error}"
+    );
   }
 }

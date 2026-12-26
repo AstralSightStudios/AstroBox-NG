@@ -22,9 +22,8 @@
     "noUnusedParameters": true,
 
     /* path alias */
-    "baseUrl": ".",
     "paths": {
-      "@/*": ["web/src/*"]
+      "@/*": ["./web/src/*"]
     }
   },
   "include": ["web/src"]
