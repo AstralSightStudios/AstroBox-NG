@@ -12,6 +12,7 @@ dependencies = [
  "android-widgets",
  "anyhow",
  "applogic",
+ "astrobox-logic-security-wasmtime",
  "base64 0.23.1",
  "block2 0.6.2",
  "bluetooth",
@@ -32,7 +33,6 @@ dependencies = [
  "hkdf 0.13.0",
  "hmac 0.13.0",
  "hostio",
- "hpke",
  "hyper-util",
  "iap",
  "image",
@@ -82,8 +82,6 @@ dependencies = [
  "tower-service",
  "url",
  "warp",
- "wasmtime 52.0.1",
- "wasmtime-wasi 52.0.1",
  "webpki-roots 1.0.12",
  "zbus 5.12.0",
  "zeroize",
@@ -524,6 +522,33 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.111",
+]
+
+[[package]]
+name = "astrobox-logic-security-wasmtime"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "ed25519-dalek",
+ "futures-util",
+ "hex",
+ "hkdf 0.13.0",
+ "hmac 0.13.0",
+ "hpke",
+ "libc",
+ "log 0.4.35",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "wasmparser 0.264.0",
+ "wasmtime 52.0.1",
+ "wasmtime-wasi 52.0.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -4372,6 +4397,7 @@ checksum = "3b4701beb608543585b5bfe6bb8e8b3cad9ed9164146917f438d40bd02878b38"
 dependencies = [
  "aead",
  "aes-gcm",
+ "getrandom 0.4.3",
  "hkdf 0.13.0",
  "hybrid-array",
  "p256",
@@ -7718,6 +7744,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9b4db3d6da204ed77bb26ba83b6122a73aeb2e87e25fbf7ad2e84c4ccbf8f72"
 dependencies = [
  "prost",
+]
+
+[[package]]
+name = "protected-logic"
+version = "1.0.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "hex",
+ "hpke",
+ "image",
+ "log 0.4.35",
+ "rand 0.10.5",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "wit-bindgen 0.64.1",
+ "zeroize",
+ "zip",
 ]
 
 [[package]]

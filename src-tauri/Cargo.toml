@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "modules/*",
+    "modules/app/protected-logic",
     "plugins/*",
     "vendor/wasmtime-internal-jit-debug",
 ]
@@ -18,3 +19,15 @@ system-interface = { git = "https://github.com/bytecodealliance/system-interface
 wasmtime-internal-fiber = { git = "https://github.com/Searchstars/wasmtime", branch = "astrobox-38.0.4-android-fiber-fix" }
 wasmtime-internal-jit-debug = { path = "vendor/wasmtime-internal-jit-debug" }
 tauri-runtime-wry = { path = "vendor/tauri-runtime-wry" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+
+[profile.fast-release]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

@@ -118,9 +118,7 @@ html[data-startup-theme].startup-theme-ready::after {
           ...(fs.existsSync(wasmEntry) ? { "@app-wasm": wasmEntry } : {}),
         },
       };
-      if (isDev) {
-        config.devtool = "eval-cheap-module-source-map";
-      }
+      config.devtool = isDev ? "eval-cheap-module-source-map" : false;
     },
   },
   performance: {
@@ -144,5 +142,6 @@ html[data-startup-theme].startup-theme-ready::after {
   output: {
     polyfill: isProduction ? "usage" : "off",
     injectStyles: isDev,
+    sourceMap: isDev ? undefined : false,
   },
 });

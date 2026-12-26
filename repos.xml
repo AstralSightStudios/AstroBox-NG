@@ -112,6 +112,14 @@
     />
 
     <repo
+        name="Rust module: astrobox-logic-security-wasmtime"
+        url="https://github.com/AstralSightStudios/astrobox-logic-security-wasmtime"
+        path="src-tauri/modules/astrobox-logic-security-wasmtime"
+        branch="main"
+        visibility="private"
+    />
+
+    <repo
         name="Rust module: netcfg"
         url="https://github.com/AstralSightStudios/AstroBox-NG-Module-NetCfg"
         path="src-tauri/modules/netcfg"
