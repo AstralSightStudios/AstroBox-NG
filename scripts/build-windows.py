@@ -93,6 +93,10 @@ def main() -> int:
     if not node:
         fail("未找到 node，请先安装 Node.js")
     pnpm = resolve_command("pnpm")
+    env = os.environ.copy()
+    # 上游升级后锁文件包含较新的前端包，关闭 pnpm 的发布冷却校验与自动重装。
+    env["pnpm_config_verify_deps_before_run"] = "false"
+    env["pnpm_config_minimum_release_age"] = "0"
 
     if not TAURI_CLI.exists():
         if args.skip_install:
@@ -103,7 +107,7 @@ def main() -> int:
         run_logged(
             [pnpm, "install", "--frozen-lockfile"],
             cwd=ROOT,
-            env=os.environ.copy(),
+            env=env,
             log_path=Path(tempfile.gettempdir()) / "astrobox-build" / "pnpm-install.log",
             shell=os.name == "nt",
         )
@@ -121,11 +125,10 @@ def main() -> int:
     except FileNotFoundError:
         fail("未找到 rustup，请先安装 Rust")
     available = toolchains.stdout or ""
-    toolchain = next((name for name in ("1.97.1", "1.98.1") if name in available), None)
+    toolchain = next((name for name in ("1.98.1", "1.98.0") if name in available), None)
     if not toolchain:
-        fail("未找到 Rust 1.97.1/1.98.1，请先执行 rustup toolchain install 1.97.1")
+        fail("未找到 Rust 1.98.x（上游 wasmtime 52 要求 Rust >= 1.98.0），请先执行 rustup toolchain install 1.98.1")
 
-    env = os.environ.copy()
     env["RUSTUP_TOOLCHAIN"] = toolchain
     env["CARGO_NET_OFFLINE"] = "false" if args.online else "true"
 
