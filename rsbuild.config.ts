@@ -120,36 +120,23 @@ html[data-startup-theme].startup-theme-ready::after {
       };
       if (isDev) {
         config.devtool = "eval-cheap-module-source-map";
-        config.cache = {
-          type: "filesystem",
-          cacheDirectory: rspackCacheDir,
-          buildDependencies: {
-            config: [path.resolve(projectRoot, "rsbuild.config.ts")],
-            packageJson: [path.resolve(projectRoot, "package.json")],
-            lockfile: [path.resolve(projectRoot, "pnpm-lock.yaml")],
-            tsconfig: [path.resolve(projectRoot, "tsconfig.json")],
-          },
-        };
-        const managedPaths = [
-          ...(config.snapshot?.managedPaths ?? []),
-          /[\\/]node_modules[\\/]/,
-          /[\\/]node_modules[\\/]\\.pnpm[\\/]/,
-        ];
-        const immutablePaths = [
-          ...(config.snapshot?.immutablePaths ?? []),
-          /[\\/]node_modules[\\/]\\.pnpm[\\/]/,
-        ];
-        config.snapshot = {
-          ...(config.snapshot ?? {}),
-          managedPaths,
-          immutablePaths,
-        };
       }
     },
   },
   performance: {
     removeConsole: isProduction,
     chunkSplit: isProduction ? { strategy: "split-by-experience" } : false,
+    buildCache: isDev
+      ? {
+          cacheDirectory: rspackCacheDir,
+          buildDependencies: [
+            path.resolve(projectRoot, "rsbuild.config.ts"),
+            path.resolve(projectRoot, "package.json"),
+            path.resolve(projectRoot, "pnpm-lock.yaml"),
+            path.resolve(projectRoot, "tsconfig.json"),
+          ],
+        }
+      : false,
   },
   dev: {
     lazyCompilation: true,

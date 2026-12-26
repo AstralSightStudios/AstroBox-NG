@@ -1,6 +1,8 @@
 # tauri-runtime-wry
 
-AstroBox vendors crates.io `tauri-runtime-wry` 2.11.3. The local change is in `src/lib.rs`: on Android and Windows, guard scripts marked `for_main_frame_only` before passing them to Wry. The native document-start APIs on these platforms can inject into subframes; the guard keeps Tauri's IPC setup out of sandboxed plugin UI. Recheck this behavior when updating Wry/Tauri.
+# tauri-runtime-wry
+
+AstroBox vendors crates.io `tauri-runtime-wry` 2.14.0. The local change is in `src/lib.rs`: on Android and Windows, guard scripts marked `for_main_frame_only` before passing them to Wry. The native document-start APIs on these platforms can inject into subframes; the guard keeps Tauri's IPC setup out of sandboxed plugin UI. Recheck this behavior when updating Wry/Tauri.
 
  <img align="right" src="https://github.com/tauri-apps/tauri/raw/dev/.github/icon.png" height="128" width="128">
 

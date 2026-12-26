@@ -55,11 +55,9 @@ PATCH_CRATES = [
     # Deeper CoreBluetooth event buffers (vendor/bluest-0.6.9/README.md).
     'bluest = { path = "vendor/bluest-0.6.9" }',
     'system-interface = { git = "https://github.com/bytecodealliance/system-interface", rev = "ec07f4951fe8e8b2fd5889977e8a53f94a42a5da" }',
-    'swift-rs = { git = "https://github.com/Searchstars/swift-rs", branch = "main" }',
     'wasmtime-internal-fiber = { git = "https://github.com/Searchstars/wasmtime", branch = "astrobox-38.0.4-android-fiber-fix" }',
     # Both dev and release need the shared Windows JIT debug registry.
     f'wasmtime-internal-jit-debug = {{ path = "{JIT_DEBUG_PATH}" }}',
-    'tao = { git = "https://github.com/Searchstars/tao", branch = "fix/ios-scene-configuration-lifetime" }',
     'tauri-runtime-wry = { path = "vendor/tauri-runtime-wry" }',
 ]
 
