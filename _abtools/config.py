@@ -45,10 +45,35 @@ WORKSPACE_STATIC_EXCLUDES = [
     "vendor/tauri-runtime-wry",
 ]
 
-# Dependency patches outside the module/plugin globs must survive dev's repair.
+# Dependency patches and nested workspace crates outside the top-level module/plugin
+# globs must survive dev's repair. Using a wildcard for ``protected-logic`` ensures
+# public checkouts (without ``modules/app``) still evaluate cleanly.
 JIT_DEBUG_PATH = "vendor/wasmtime-internal-jit-debug"
 LEGACY_JIT_DEBUG_PATH = f"{JIT_DEBUG_PATH}-48.0.2"
-WORKSPACE_STATIC_MEMBERS = [JIT_DEBUG_PATH]
+PROTECTED_LOGIC_GLOB = "modules/*/protected-logic"
+LEGACY_PROTECTED_LOGIC_PATH = "modules/app/protected-logic"
+WORKSPACE_STATIC_MEMBERS = [PROTECTED_LOGIC_GLOB, JIT_DEBUG_PATH]
+
+# Default release profiles pinned at the workspace root so dev's self-heal never
+# strips release hardening (LTO, strip, panic=abort) or fast-release settings.
+DEFAULT_PROFILE_SECTIONS = {
+    "profile.release": "\n".join(
+        [
+            "lto = true",
+            "codegen-units = 1",
+            'panic = "abort"',
+            "strip = true",
+            "debug = false",
+        ]
+    ),
+    "profile.fast-release": "\n".join(
+        [
+            'inherits = "release"',
+            'lto = "thin"',
+            "codegen-units = 16",
+        ]
+    ),
+}
 
 # [patch.crates-io] pins required by the workspace.
 PATCH_CRATES = [
@@ -140,15 +165,23 @@ def _workspace_array(workspace: str, key: str) -> List[str]:
     return re.findall(r'"([^"]+)"', m.group(1)) if m else []
 
 
+def _is_top_level_glob_member(item: str) -> bool:
+    """True for direct ``modules/<name>`` or ``plugins/<name>`` entries already covered by globs."""
+    parts = item.split("/")
+    return len(parts) == 2 and parts[0] in ("modules", "plugins")
+
+
 def _carried_over(current: str):
-    """Members, excludes and patch lines of ``current`` that must survive a re-pin."""
+    """Members, excludes, patch lines and extra sections of ``current`` that must survive a re-pin."""
     sections = _sections(current)
     workspace = sections.get("workspace", "")
-    # Per-module members are exactly the drift the re-pin exists to undo.
+    # Direct per-module/plugin members are covered by ``modules/*`` and ``plugins/*``;
+    # nested crates (e.g. ``modules/app/subcrate``) are not, so keep them.
     members = [
         item
         for item in _workspace_array(workspace, "members")
-        if not item.startswith(("modules/", "plugins/")) and item != LEGACY_JIT_DEBUG_PATH
+        if not _is_top_level_glob_member(item)
+        and item not in (LEGACY_JIT_DEBUG_PATH, LEGACY_PROTECTED_LOGIC_PATH)
     ]
     excludes = _workspace_array(workspace, "exclude")
     patches = {}
@@ -160,7 +193,12 @@ def _carried_over(current: str):
             if key.group(1) == "wasmtime-internal-jit-debug":
                 line = line.replace(f'"{LEGACY_JIT_DEBUG_PATH}"', f'"{JIT_DEBUG_PATH}"')
             patches[key.group(1)] = line
-    return members, excludes, patches
+    extra_sections = {
+        header: body.strip()
+        for header, body in sections.items()
+        if header not in ("workspace", "patch.crates-io") and body.strip()
+    }
+    return members, excludes, patches, extra_sections
 
 
 def canonical_cargo_toml(current: Optional[str] = None) -> str:
@@ -168,17 +206,20 @@ def canonical_cargo_toml(current: Optional[str] = None) -> str:
 
     ``resolver`` and the ``modules/*`` / ``plugins/*`` globs are always the
     pinned values. Everything else starts from the pinned lists; given the
-    file's ``current`` text, entries it has beyond those (and its own value for
-    a pinned patch) are kept rather than stripped.
+    file's ``current`` text, entries it has beyond those (its own value for a
+    pinned patch, nested workspace members, and extra tables such as
+    ``[profile.*]``) are kept rather than stripped.
     """
     members = ["modules/*", "plugins/*", *WORKSPACE_STATIC_MEMBERS]
     excludes = list(WORKSPACE_STATIC_EXCLUDES)
     patches = {_PATCH_KEY_RE.match(line).group(1): line for line in PATCH_CRATES}
+    extra_sections = dict(DEFAULT_PROFILE_SECTIONS)
     if current:
-        extra_members, extra_excludes, current_patches = _carried_over(current)
+        extra_members, extra_excludes, current_patches, current_extra_sections = _carried_over(current)
         members += [item for item in extra_members if item not in members]
         excludes += [item for item in extra_excludes if item not in excludes]
         patches.update(current_patches)
+        extra_sections.update(current_extra_sections)
 
     lines = [
         "[workspace]",
@@ -191,8 +232,10 @@ def canonical_cargo_toml(current: Optional[str] = None) -> str:
         "",
         "[patch.crates-io]",
         *patches.values(),
-        "",
     ]
+    for header, body in extra_sections.items():
+        lines += ["", f"[{header}]", body]
+    lines.append("")
     return "\n".join(lines)
 
 

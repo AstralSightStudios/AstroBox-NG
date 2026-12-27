@@ -1,8 +1,8 @@
 [workspace]
 members = [
     "modules/*",
-    "modules/app/protected-logic",
     "plugins/*",
+    "modules/*/protected-logic",
     "vendor/wasmtime-internal-jit-debug",
 ]
 exclude = [
