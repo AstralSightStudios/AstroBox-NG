@@ -6156,6 +6156,7 @@ dependencies = [
  "log 0.4.35",
  "rand 0.10.5",
  "reqwest",
+ "rustls 0.23.48",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -6164,6 +6165,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -7466,6 +7468,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "inappbrowser",
+ "libc",
  "log 0.4.35",
  "once_cell",
  "os_info",
