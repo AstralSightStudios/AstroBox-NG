@@ -65,7 +65,9 @@
 - 拖动期间 DOM 顺序冻结在拿起时的顺序（`domOrder`），不要去掉：触摸目标一旦被 React 挪走，touchmove 不再冒泡到网格，拦不住页面滚动。
 
 ### 前端字体：MiSans 是切过片的
-全局字体栈是 `-apple-system, "SF Pro", "PingFang SC", "Geist", Inter, MiSans`，字体回退是**逐字形**的：iOS / macOS 上汉字命中系统的 PingFang SC，MiSans 一次都走不到；Android 上前面几个全部落空（PingFang 是苹果独有），Geist 只有拉丁字母，于是**每一个汉字都落到 MiSans**——那是个 11.87 MB 的整包。
+全局字体栈是 `-apple-system, "SF Pro", "PingFang SC", "Linoval Sans Latin", MiSans`，字体回退是**逐字形**的：iOS / macOS 上汉字命中系统的 PingFang SC，MiSans 一次都走不到；Android 上前面几个全部落空（PingFang 是苹果独有），Linoval Sans Latin 只有拉丁字形，于是**每一个汉字都落到 MiSans**——那是个 11.87 MB 的整包。
+
+Linoval Sans Latin 1.520 以可变 woff2 形式放在 `web/src/fonts/`（六轴含 `MONO`，等宽场景统一用 `.app-mono` 或 `font-variation-settings: "MONO" 1`，不要再引入独立等宽字体；授权见 `web/src/fonts/OFL.txt`）。
 
 所以 MiSans 的 `@font-face` 不在 `App.css` 里，而在 `web/src/fonts/misans/misans.css`，由 `scripts/split-misans.py` 生成（产物提交进仓库，正常构建不需要装 fonttools）。头部按**本项目自己的用字频率**切成 5 片覆盖界面全部文案，尾部生僻字直接指回原整包。**不要手改那个 css，也不要再写 `url(MiSans-VariableFont.woff2)` 直接引整包**；换字体或改切片策略时重跑脚本（用法见脚本头部注释）。
 

@@ -118,6 +118,17 @@ html[data-startup-theme].startup-theme-ready::after {
           ...(fs.existsSync(wasmEntry) ? { "@app-wasm": wasmEntry } : {}),
         },
       };
+      config.module = config.module ?? {};
+      config.module.rules = [
+        ...(config.module.rules ?? []),
+        {
+          test: /\.lottie$/,
+          type: "asset/resource",
+          generator: {
+            filename: "static/media/[name].[contenthash:8][ext]",
+          },
+        },
+      ];
       config.devtool = isDev ? "eval-cheap-module-source-map" : false;
     },
   },

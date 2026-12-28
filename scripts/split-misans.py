@@ -3,10 +3,10 @@
 
 ## 为什么要切
 
-全局字体栈是 `-apple-system, "SF Pro", "PingFang SC", "Geist", Inter, MiSans`，
+全局字体栈是 `-apple-system, "SF Pro", "PingFang SC", "Linoval Sans Latin", MiSans`，
 字体回退是**逐字形**的：iOS / macOS 上汉字命中系统的 PingFang SC，MiSans 一次都
-用不到；Android 上前面几个全部落空（PingFang 是苹果独有的），Geist 又只有拉丁
-字母，于是**每一个汉字都落到 MiSans**。那是一个 11.87 MB 的 woff2，冷启动要整个
+用不到；Android 上前面几个全部落空（PingFang 是苹果独有的），Linoval Sans Latin
+只有拉丁字形，于是**每一个汉字都落到 MiSans**。那是一个 11.87 MB 的 woff2，冷启动要整个
 解压建表才能画出第一个汉字，`font-display: swap` 还会让全部文字先用兜底字体画
 一遍再回流重排。
 
