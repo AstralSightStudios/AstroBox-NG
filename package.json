@@ -15,6 +15,8 @@
     "tauri:fastbuild": "node ./scripts/tauri-runner.mjs build -- --profile fast-release"
   },
   "dependencies": {
+    "@base-ui/react": "^1.10.0",
+    "@claralight-design/react": "0.0.3",
     "@claralight-design/smooth-capsule": "^2.0.0",
     "@claralight-design/wallpaper-engine": "^0.3.1",
     "@ctrl/tinycolor": "^4.3.2",
