@@ -79,6 +79,11 @@ const plugin = () => ({
       if (root.nodes.length > 0) {
         const marker = new AtRule({ name: "layer", params: LAYER_NAME });
         marker.raws.before = "\n";
+        // 原文件若以 `}` 结尾（如仅含 @layer components { ... }），PostCSS 会把
+        // root.raws.semicolon 标成 false，导致末尾追加的 `@layer app` 缺分号；
+        // Rspack 把它与同 chunk 下一份样式表（如 @lesetong/cardstack/style.css）
+        // 拼接后会变成 `@layer app @layer app { ... }`，被 LightningCSS 整段丢弃。
+        root.raws.semicolon = true;
         root.append(marker);
       }
       return;
