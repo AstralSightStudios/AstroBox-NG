@@ -268,6 +268,37 @@ check_deps() {
     fi
 }
 
+ensure_rust_toolchain() {
+    if [ -n "${RUSTUP_TOOLCHAIN:-}" ]; then
+        return 0
+    fi
+
+    local required="1.98.0"
+    local best="" candidate version
+    while read -r candidate; do
+        candidate="${candidate%% *}"
+        if [[ "$candidate" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            version="${BASH_REMATCH[1]}"
+            if [ "$(printf '%s\n%s\n' "$required" "$version" | sort -V | head -n 1)" = "$required" ]; then
+                best="$candidate"
+            fi
+        fi
+    done < <(rustup toolchain list 2>/dev/null)
+
+    if [ -z "$best" ]; then
+        err "需要 Rust >= $required，请先运行：rustup toolchain install $required --profile minimal"
+        exit 1
+    fi
+
+    export RUSTUP_TOOLCHAIN="$best"
+    info "使用 Rust 工具链: $RUSTUP_TOOLCHAIN"
+
+    if ! rustup target list --installed --toolchain "$RUSTUP_TOOLCHAIN" | grep -qx "wasm32-wasip2"; then
+        info "安装 wasm32-wasip2 目标..."
+        rustup target add wasm32-wasip2 --toolchain "$RUSTUP_TOOLCHAIN"
+    fi
+}
+
 # ============================================================
 # 构建步骤
 # ============================================================
@@ -296,8 +327,13 @@ step_build() {
     info "=========================================="
 
     cd "$PROJECT_ROOT"
-    # 预先整理 CEF（Chromium）运行时到 target/cef-runtime
-    bash "$PROJECT_ROOT/src-tauri/modules/app/linux/stage-cef-runtime.sh"
+    export CEF_PATH="${CEF_PATH:-$HOME/.local/share/astrobox-cef-dist}"
+    local stage_script="$PROJECT_ROOT/src-tauri/modules/app/linux/stage-cef-runtime.sh"
+    if ! bash "$stage_script"; then
+        info "CEF 运行时尚未下载，先编译一次触发 cef-dll-sys 下载..."
+        pnpm tauri build --no-bundle
+        bash "$stage_script"
+    fi
 
     local bundles=()
     local has_native_bundle=false
@@ -421,6 +457,7 @@ fi
 echo ""
 info "已选择: ${SELECTED_TARGETS[*]}"
 check_deps
+ensure_rust_toolchain
 
 echo ""
 info "=========================================="

@@ -275,6 +275,10 @@ impl WindowBuilder for WindowBuilderWrapper {
     self
   }
 
+  fn no_redirection_bitmap(self, _enable: bool) -> Self {
+    self
+  }
+
   fn decorations(mut self, decorations: bool) -> Self {
     self.attrs.inner = self.attrs.inner.with_decorations(decorations);
     self
@@ -430,7 +434,7 @@ impl WindowBuilder for WindowBuilderWrapper {
     target_os = "netbsd",
     target_os = "openbsd"
   ))]
-  fn transient_for(self, _parent: &impl gtk::glib::IsA<gtk::Window>) -> Self {
+  fn transient_for(self, _parent: &impl gtk::prelude::IsA<gtk::Window>) -> Self {
     self
   }
 
