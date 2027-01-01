@@ -42,6 +42,7 @@
     "@types/hast": "^3.0.5",
     "axios": "^1.23.0",
     "calligraph": "^1.4.1",
+    "core-js": "^3.52.0",
     "dayjs": "^1.11.23",
     "embla-carousel-react": "^8.6.0",
     "embla-carousel-wheel-gestures": "^8.1.0",

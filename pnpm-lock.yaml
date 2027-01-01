@@ -89,6 +89,9 @@ importers:
       calligraph:
         specifier: ^1.4.1
         version: 1.4.1(motion@15.0.3(react-dom@19.3.1(react@19.3.1))(react@19.3.1))(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      core-js:
+        specifier: ^3.52.0
+        version: 3.52.0
       dayjs:
         specifier: ^1.11.23
         version: 1.11.23
@@ -185,13 +188,13 @@ importers:
         version: 3.3.0(@types/react-dom@19.3.0(@types/react@19.3.4))(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@rsbuild/core':
         specifier: ^2.3.10
-        version: 2.3.10(core-js@3.46.0)
+        version: 2.3.10(core-js@3.52.0)
       '@rsbuild/plugin-react':
         specifier: ^2.1.1
-        version: 2.1.1(@rsbuild/core@2.3.10(core-js@3.46.0))(@rspack/core@2.3.7(@swc/helpers@0.5.24))
+        version: 2.1.1(@rsbuild/core@2.3.10(core-js@3.52.0))(@rspack/core@2.3.7(@swc/helpers@0.5.24))
       '@rsbuild/plugin-svgr':
         specifier: ^2.0.7
-        version: 2.0.7(@rsbuild/core@2.3.10(core-js@3.46.0))(@rspack/core@2.3.7(@swc/helpers@0.5.24))(typescript@7.1.2)
+        version: 2.0.7(@rsbuild/core@2.3.10(core-js@3.52.0))(@rspack/core@2.3.7(@swc/helpers@0.5.24))(typescript@7.1.2)
       '@tailwindcss/postcss':
         specifier: ^4.3.5
         version: 4.3.5
@@ -2669,8 +2672,8 @@ packages:
   convert-source-map@2.0.0:
     resolution: {integrity: sha512-Kvp459HrV2FEJ1CAsi1Ku+MY3kasH19TFykTz2xWmMeq6bk2NU3XXvfJ+Q61m0xktWwt+1HSYf3JZsTms3aRJg==}
 
-  core-js@3.46.0:
-    resolution: {integrity: sha512-vDMm9B0xnqqZ8uSBpZ8sNtRtOdmfShrvT6h2TuQGLs0Is+cR0DYbj/KWP6ALVNbWPpqA/qPLoOuppJN07humpA==}
+  core-js@3.52.0:
+    resolution: {integrity: sha512-mlIMGqd1XxzbdIJzEYnhj5V/z4ciyZ4V4xsw13z2ZINqviuET66XPGcqsUIWd4pcu7DIc9Ar/p9iwZV6PNDviA==}
 
   cosmiconfig@8.3.6:
     resolution: {integrity: sha512-kcZ6+W5QzcJ3P1Mt+83OUv/oHFqZHIx8DuxG6eZ5RGMERoLqp4BuGjhHLYGK+Kf5XVkQvqBSmAy/nGWN3qDgEA==}
@@ -5689,34 +5692,34 @@ snapshots:
       - '@types/react'
       - immer
 
-  '@rsbuild/core@2.3.10(core-js@3.46.0)':
+  '@rsbuild/core@2.3.10(core-js@3.52.0)':
     dependencies:
       '@rspack/core': 2.3.7(@swc/helpers@0.5.24)
       '@swc/helpers': 0.5.24
     optionalDependencies:
-      core-js: 3.46.0
+      core-js: 3.52.0
     transitivePeerDependencies:
       - '@module-federation/runtime-tools'
 
-  '@rsbuild/plugin-react@2.1.1(@rsbuild/core@2.3.10(core-js@3.46.0))(@rspack/core@2.3.7(@swc/helpers@0.5.24))':
+  '@rsbuild/plugin-react@2.1.1(@rsbuild/core@2.3.10(core-js@3.52.0))(@rspack/core@2.3.7(@swc/helpers@0.5.24))':
     dependencies:
       '@rspack/plugin-react-refresh': 2.0.4(@rspack/core@2.3.7(@swc/helpers@0.5.24))(react-refresh@0.19.0)
       react-refresh: 0.19.0
     optionalDependencies:
-      '@rsbuild/core': 2.3.10(core-js@3.46.0)
+      '@rsbuild/core': 2.3.10(core-js@3.52.0)
     transitivePeerDependencies:
       - '@rspack/core'
 
-  '@rsbuild/plugin-svgr@2.0.7(@rsbuild/core@2.3.10(core-js@3.46.0))(@rspack/core@2.3.7(@swc/helpers@0.5.24))(typescript@7.1.2)':
+  '@rsbuild/plugin-svgr@2.0.7(@rsbuild/core@2.3.10(core-js@3.52.0))(@rspack/core@2.3.7(@swc/helpers@0.5.24))(typescript@7.1.2)':
     dependencies:
-      '@rsbuild/plugin-react': 2.1.1(@rsbuild/core@2.3.10(core-js@3.46.0))(@rspack/core@2.3.7(@swc/helpers@0.5.24))
+      '@rsbuild/plugin-react': 2.1.1(@rsbuild/core@2.3.10(core-js@3.52.0))(@rspack/core@2.3.7(@swc/helpers@0.5.24))
       '@svgr/core': 8.1.0(typescript@7.1.2)
       '@svgr/plugin-jsx': 8.1.0(@svgr/core@8.1.0(typescript@7.1.2))
       '@svgr/plugin-svgo': 8.1.0(@svgr/core@8.1.0(typescript@7.1.2))(typescript@7.1.2)
       deepmerge: 4.3.1
       loader-utils: 3.3.1
     optionalDependencies:
-      '@rsbuild/core': 2.3.10(core-js@3.46.0)
+      '@rsbuild/core': 2.3.10(core-js@3.52.0)
     transitivePeerDependencies:
       - '@rspack/core'
       - supports-color
@@ -6367,8 +6370,7 @@ snapshots:
 
   convert-source-map@2.0.0: {}
 
-  core-js@3.46.0:
-    optional: true
+  core-js@3.52.0: {}
 
   cosmiconfig@8.3.6(typescript@7.1.2):
     dependencies:
